@@ -4,7 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.filters import CommandObject
 from aiogram.types import Message
+from finfly.db.requests import add_transaction, update_transaction
 from finfly.routers.user import stats as sr
 from finfly.routers.user import advice as ar
 from finfly.services import stats as s
@@ -150,30 +152,67 @@ async def test_typed_receipts_in_summary_top_and_metrics(
 
 
 @pytest.mark.asyncio
-async def test_edited_receipt_moves_to_new_month_and_counts_as_one_edit(
+async def test_edited_receipt_moves_to_new_month_in_reports(
+    database, monkeypatch
+):
+    monkeypatch.setattr(s, "utc_now", lambda: datetime(2026, 11, 29, 12))
+    receipt = await add_transaction(
+        user_id=1,
+        merchant="УДО",
+        amount=400,
+        currency="RUB",
+        category="Продукты",
+        purchase_date=date(2026, 11, 9),
+    )
+    msg = message()
+    await s.set_option(1, "stats_view", {"period": "month"})
+    await sr.report(msg, 1, "top")
+    assert "09.11.2026 — УДО: 400.00 ₽" in msg.answer.await_args.args[0]
+
+    await update_transaction(
+        1, receipt.id, merchant="Пятёрочка", purchase_date=date(2026, 10, 28)
+    )
+    await sr.report(msg, 1, "top")
+    assert "Покупок за выбранный период нет" in msg.answer.await_args.args[0]
+    await sr.cmd_stats(msg, AsyncMock())
+    assert "Покупок: 0" in msg.answer.await_args.args[0]
+    await sr.report(msg, 1, "metrics")
+    assert "Операций: 1" in msg.answer.await_args.args[0].splitlines()
+
+    await s.set_option(1, "stats_view", {"period": "previous_month"})
+    await sr.cmd_stats(msg, AsyncMock())
+    summary = msg.answer.await_args.args[0]
+    assert "Покупок: 1" in summary
+    assert "Расходы с учётом возвратов: 400.00 ₽" in summary
+    await sr.report(msg, 1, "top")
+    assert "28.10.2026 — Пятёрочка: 400.00 ₽" in msg.answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_metrics_count_two_corrections_on_one_receipt(
     database, monkeypatch
 ):
     receipt = tx(amount=400, merchant="УДО", day=date(2026, 11, 9))
     receipt.edited_fields = []
+    foreign = tx(2, user=2)
+    foreign.edited_fields = []
     monkeypatch.setattr(s, "utc_now", lambda: datetime(2026, 11, 29, 12))
     monkeypatch.setattr(
-        sr, "load_transactions", AsyncMock(return_value=[receipt])
+        sr, "load_transactions", AsyncMock(return_value=[receipt, foreign])
     )
-    monkeypatch.setattr(sr, "get_cards", AsyncMock(return_value=[]))
-    msg = message()
     await s.set_option(1, "stats_view", {"period": "month"})
-    await sr.report(msg, 1, "top")
-    assert "УДО: 400.00 ₽" in msg.answer.await_args.args[0]
+    msg, state = message(), AsyncMock()
+    command = CommandObject(command="metrics")
+    await sr.report_command(msg, command, state)
+    assert (
+        "Без ручной правки: 1 из 1 чека (100%)"
+        in msg.answer.await_args.args[0]
+    )
 
     receipt.merchant = "Пятёрочка"
     receipt.purchase_date = date(2026, 10, 28)
     receipt.edited_fields = ["merchant", "purchase_date"]
-    await sr.report(msg, 1, "top")
-    assert "400.00 ₽" not in msg.answer.await_args.args[0]
-    await s.set_option(1, "stats_view", {"period": "previous_month"})
-    await sr.report(msg, 1, "top")
-    assert "28.10.2026 — Пятёрочка: 400.00 ₽" in msg.answer.await_args.args[0]
-    await sr.report(msg, 1, "metrics")
+    await sr.report_command(msg, command, state)
     text = msg.answer.await_args.args[0]
     assert (
         "Операций: 1" in text and "Без ручной правки: 0 из 1 чека (0%)" in text
@@ -432,6 +471,10 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     await submit(sr.BTN_STATS)
     home = ["Период", "Фильтры", "Отчёты", "Ещё"]
     assert list(visible_buttons()) == home
+    await press("Фильтры")
+    await press("Валюта")
+    await press("RUB")
+    assert list(visible_buttons()) == home
     await press("Отчёты")
     assert {
         "График",
@@ -457,17 +500,17 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     await press("Метрики")
     await press("Назад")
     await press("Назад")
-    await press("Фильтры")
-    await press("Валюта")
-    await press("RUB")
     assert list(visible_buttons()) == home
+    view = (await s.get_options(1))["stats_view"]
+    assert view == {**previous["stats_view"], "currency": "RUB"}
+    summary = session.sent[-1].text
+    assert "01.10.2026 — 31.10.2026" in summary and "Валюта: RUB" in summary
     await press("Фильтры")
     await press("Сбросить валюту")
     assert list(visible_buttons()) == home
     assert (await s.get_options(1))["stats_view"] == previous["stats_view"]
     assert "01.10.2026 — 31.10.2026" in session.sent[-1].text
 
-    from finfly.db.requests import update_transaction
     from finfly.services.agents import recommender
 
     monkeypatch.setattr(recommender, "utc_now", s.utc_now)

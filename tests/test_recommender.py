@@ -132,8 +132,9 @@ async def test_empty_history_does_not_call_model(database, inputs, llm):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tap_old_why", [False, True], ids=["reopen", "why"])
 async def test_corrected_transfer_leaves_only_current_expenses(
-    database, inputs, llm
+    database, inputs, llm, tap_old_why
 ):
     receipt, transfer = inputs[:2]
     receipt.amount = 400
@@ -149,8 +150,10 @@ async def test_corrected_transfer_leaves_only_current_expenses(
     assert llm.await_count == 1
 
     transfer.operation_type = "transfer_in"
-    assert await r.current_saved_advice(1, original.button_token) is None
+    if tap_old_why:
+        assert await r.current_saved_advice(1, original.button_token) is None
     updated = await r.generate_advice(1)
+    assert not updated.cached
     assert "400.00 ₽" in updated.explanation()
     assert "Переводы" not in updated.render(True)
     assert "1 000.00 ₽" not in updated.explanation()
@@ -160,6 +163,36 @@ async def test_corrected_transfer_leaves_only_current_expenses(
     assert await r.generate_advice(1) is None
     assert (await s.get_options(1)).get("last_advice") is None
     assert llm.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_short_advice_limits_actions_and_keeps_figures_in_why(
+    database, inputs, monkeypatch
+):
+    expenses = [
+        ("Продукты", 1000),
+        ("Транспорт", 300),
+        ("Связь", 200),
+        ("Досуг", 100),
+    ]
+    inputs[:] = [
+        tx(i, day=date(2026, 10, 20), category=category, amount=amount)
+        for i, (category, amount) in enumerate(expenses, 1)
+    ]
+    inputs.append(
+        tx(5, day=date(2026, 9, 20), category="Продукты", amount=500)
+    )
+    monkeypatch.setattr(r, "allow_action", lambda *args, **kwargs: False)
+
+    result = await r.generate_advice(1)
+    short, why = result.render(), result.explanation()
+    assert len(result.actions) == 3
+    for action in result.actions:
+        assert action["title"] in short
+        assert action["evidence"] not in short
+        assert action["evidence"] in why
+    assert "₽" not in short and "%" not in short
+    assert "1 000.00 ₽" in why and "100.0%" in why
 
 
 @pytest.mark.asyncio

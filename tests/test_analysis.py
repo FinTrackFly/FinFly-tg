@@ -68,19 +68,39 @@ def test_only_transfers_still_visible():
 
 
 def test_income_and_refund_change_balance_but_not_average_purchase():
+    transfer = tx(
+        2, amount=1000, category="Переводы", operation_type="expense"
+    )
     rows = [
         tx(1, amount=5000, operation_type="income", transfer=True),
-        tx(2, amount=1000, operation_type="transfer_in"),
+        transfer,
         tx(3, amount=400, operation_type="expense"),
         tx(4, amount=700, operation_type="own_transfer"),
     ]
-    before = s.build_summary(rows)
-    assert before.income == {"RUB": 6000}
-    assert before.totals == {"RUB": 400}
-    assert before.balance == {"RUB": 5600}
-    assert before.count == before.transfers == 1
+    mistaken = s.build_summary(rows)
+    assert mistaken.income == {"RUB": 5000}
+    assert mistaken.totals == {"RUB": 1400}
+    assert mistaken.balance == {"RUB": 3600}
+    assert mistaken.count == 2
+    assert "Средний чек покупок: 700.00 ₽" in s.format_summary(
+        mistaken, [], "октябрь"
+    )
+
+    transfer.operation_type = "transfer_in"
+    corrected = s.build_summary(rows)
+    assert corrected.income == {"RUB": 6000}
+    assert corrected.totals == {"RUB": 400}
+    assert corrected.balance == {"RUB": 5600}
+    assert corrected.count == corrected.transfers == 1
+    assert "Переводы" not in corrected.by_category
+    assert "Средний чек покупок: 400.00 ₽" in s.format_summary(
+        corrected, [], "октябрь"
+    )
+
     rows.append(tx(5, amount=100, operation_type="refund"))
     after = s.build_summary(rows)
+    assert after.income == {"RUB": 6000}
+    assert after.count == after.refunds == 1
     assert after.totals == {"RUB": 300} and after.refunded == {"RUB": 100}
     assert after.balance == {"RUB": 5700}
     text = s.format_summary(after, [], "октябрь")
