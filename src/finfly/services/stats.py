@@ -1,4 +1,4 @@
-"""Расходы, сигналы для проверки и настройки раздела аналитики.
+"""Доходы, расходы, метрики обработки чеков и настройки аналитики.
 
 Даты покупки имеют приоритет над датой загрузки. Денежные суммы разных
 валют никогда не складываются. Сигналы не являются доказательством обмана.
@@ -20,12 +20,32 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from html import escape
+from statistics import median
 
-from finfly.core.utils import median_or_zero, normalize_merchant, utc_now
+from finfly.core.utils import normalize_merchant, utc_now
 
 logger = logging.getLogger(__name__)
 ZERO = Decimal("0")
 CENT = Decimal("0.01")
+OPERATION_KINDS = {
+    "expense": "purchase",
+    "purchase": "purchase",
+    "income": "income",
+    "transfer_in": "transfer_in",
+    "transfer_out": "transfer_out",
+    "refund": "refund",
+    "own_transfer": "own_transfer",
+    "self_transfer": "own_transfer",
+}
+PARSER_FIELD_NAMES = {
+    "merchant": "merchant",
+    "amount": "total",
+    "currency": "currency",
+    "purchase_date": "date",
+    "operation_type": "operation_type",
+    "category": "category",
+}
+EDITABLE_FIELDS = set(PARSER_FIELD_NAMES) | set(PARSER_FIELD_NAMES.values())
 SYMBOLS = {
     "RUB": "₽",
     "USD": "$",
@@ -135,21 +155,42 @@ def transaction_date(tx, tz=UTC) -> date:
     return created.astimezone(tz).date()
 
 
+def operation_kind(tx):
+    kind = getattr(tx, "operation_type", None)
+    if kind:
+        return OPERATION_KINDS.get(kind, "unknown")
+    if getattr(tx, "is_transfer", False):
+        return "own_transfer"
+    if getattr(tx, "is_refund", False) or money(tx.amount) < ZERO:
+        return "refund"
+    return "purchase"
+
+
 def signed_amount(tx):
-    amount = money(tx.amount)
-    return -abs(amount) if getattr(tx, "is_refund", False) else amount
+    """Вклад операции в расходы за вычетом возвратов."""
+    kind = operation_kind(tx)
+    amount = abs(money(tx.amount))
+    if kind == "refund":
+        return -amount
+    if kind in {"purchase", "transfer_out"}:
+        return amount
+    return ZERO
 
 
 def is_refund(tx):
-    return not tx.is_transfer and signed_amount(tx) < ZERO
+    return signed_amount(tx) < ZERO
 
 
 def is_financial(tx):
-    return not tx.is_transfer and signed_amount(tx) != ZERO
+    return signed_amount(tx) != ZERO
 
 
 def is_expense(tx) -> bool:
-    return not tx.is_transfer and signed_amount(tx) > ZERO
+    return signed_amount(tx) > ZERO
+
+
+def is_purchase(tx) -> bool:
+    return operation_kind(tx) == "purchase" and money(tx.amount) != ZERO
 
 
 def owned(transactions, user_id: int) -> list:
@@ -177,25 +218,39 @@ class Summary:
     category_counts: Counter = field(default_factory=Counter)
     merchant_counts: Counter = field(default_factory=Counter)
     currency_counts: Counter = field(default_factory=Counter)
+    income: dict = field(default_factory=lambda: defaultdict(Decimal))
+    unknown: int = 0
+
+    @property
+    def balance(self) -> dict:
+        return {
+            code: self.income.get(code, ZERO) - self.totals.get(code, ZERO)
+            for code in self.income.keys() | self.totals.keys()
+        }
 
 
 def build_summary(transactions) -> Summary:
-    """Расходы за вычетом возвратов: отрицательная сумма или is_refund.
-
-    Положительную запись без признака возврата считаем покупкой: менять
-    договор команды о хранении операций или угадывать по тексту нельзя.
-    """
+    """Сводка по валютам. totals — расходы с учётом возвратов."""
     result = Summary()
     for tx in transactions:
-        if tx.is_transfer:
+        kind = operation_kind(tx)
+        if kind == "own_transfer":
             result.transfers += 1
-        if not is_financial(tx):
             continue
-        amount = signed_amount(tx)
-        if amount < ZERO:
+        if kind == "unknown":
+            result.unknown += 1
+            continue
+        amount = abs(money(tx.amount))
+        if not amount:
+            continue
+        if kind in {"income", "transfer_in"}:
+            result.income[tx.currency] += amount
+            continue
+        if kind == "refund":
             result.refunds += 1
-            result.refunded[tx.currency] -= amount
-        else:
+            result.refunded[tx.currency] += amount
+            amount = -amount
+        elif kind == "purchase":
             result.count += 1
             result.gross[tx.currency] += amount
             result.currency_counts[tx.currency] += 1
@@ -204,7 +259,8 @@ def build_summary(transactions) -> Summary:
         result.totals[tx.currency] += amount
         result.by_category[tx.category][tx.currency] += amount
         result.by_card[tx.card_id][tx.currency] += amount
-        result.by_merchant[tx.merchant][tx.currency] += amount
+        if kind != "transfer_out":
+            result.by_merchant[tx.merchant][tx.currency] += amount
     return result
 
 
@@ -221,17 +277,25 @@ def currency_groups(groups: dict, currency: str) -> list:
 
 def format_summary(summary: Summary, cards, period: str) -> str:
     lines = [
-        f"Расходы: {period}",
+        f"Доходы и расходы за период {period}",
         f"Покупок: {summary.count}; возвратов: {summary.refunds}",
     ]
     names = {card.id: card.name for card in cards}
-    if not summary.count and not summary.refunds:
+    if not summary.totals and not summary.unknown:
         lines.append("Расходов за этот период нет.")
-    for currency, total in sorted(summary.totals.items()):
+    for currency, balance in sorted(summary.balance.items()):
+        income = summary.income.get(currency, ZERO)
+        total = summary.totals.get(currency, ZERO)
         lines += [
             "",
-            "Итого с учётом возвратов: " + display_money(total, currency),
+            "Доходы: " + display_money(income, currency),
+            "Расходы с учётом возвратов: " + display_money(total, currency),
+            "Разница: "
+            + ("+" if balance > ZERO else "")
+            + display_money(balance, currency),
         ]
+        if currency not in summary.totals:
+            continue
         if summary.currency_counts[currency]:
             average = (
                 summary.gross[currency] / summary.currency_counts[currency]
@@ -239,34 +303,41 @@ def format_summary(summary: Summary, cards, period: str) -> str:
             lines.append(
                 "Средний чек покупок: " + display_money(average, currency)
             )
-        if summary.refunded[currency]:
+        if summary.refunded.get(currency):
             lines.append(
                 "Возвращено: "
                 + display_money(summary.refunded[currency], currency)
             )
         groups = currency_groups(summary.by_category, currency)
         shares = total > ZERO and all(amount >= ZERO for _, amount in groups)
-        lines.append("По категориям:")
+        if groups:
+            lines.append("По категориям:")
         for category, amount in groups:
             share = f" ({amount / total:.0%})" if shares else ""
             lines.append(
                 f"• {category}: {display_money(amount, currency)}{share}"
             )
-        lines.append("По картам:")
-        for card_id, amount in currency_groups(summary.by_card, currency):
+        card_groups = currency_groups(summary.by_card, currency)
+        if card_groups:
+            lines.append("По картам:")
+        for card_id, amount in card_groups:
             lines.append(
                 f"• {names.get(card_id, 'Без карты')}:"
                 f" {display_money(amount, currency)}"
             )
-        lines.append("Магазины с наибольшими расходами:")
-        for merchant, amount in currency_groups(summary.by_merchant, currency)[
-            :3
-        ]:
+        merchants = currency_groups(summary.by_merchant, currency)[:3]
+        if merchants:
+            lines.append("Магазины с наибольшими расходами:")
+        for merchant, amount in merchants:
             lines.append(f"• {merchant}: {display_money(amount, currency)}")
     if summary.transfers:
         lines.append(
             "Переводов между своими счетами, исключённых из расходов:"
             f" {summary.transfers}"
+        )
+    if summary.unknown:
+        lines.append(
+            f"Операций с неуточнённым типом вне итогов: {summary.unknown}"
         )
     return "\n".join(lines)
 
@@ -277,22 +348,107 @@ def summary_for_prompt(
     return format_summary(summary, cards, period)
 
 
+def _same_field(name, actual, expected):
+    if actual is None:
+        return False
+    if name == "amount":
+        try:
+            amount = Decimal(str(actual).replace(",", "."))
+            target = Decimal(str(expected).replace(",", "."))
+        except InvalidOperation:
+            return False
+        return amount.is_finite() and target.is_finite() and amount == target
+    if name == "operation_type":
+        return OPERATION_KINDS.get(actual, actual) == OPERATION_KINDS.get(
+            expected, expected
+        )
+    return " ".join(str(actual).casefold().split()) == " ".join(
+        str(expected).casefold().split()
+    )
+
+
+def _checked_fields(tx):
+    original = getattr(tx, "extracted_fields", None)
+    expected = getattr(tx, "expected_fields", None)
+    if not isinstance(original, dict) or not isinstance(expected, dict):
+        return
+    expected_kind = OPERATION_KINDS.get(expected.get("operation_type"))
+    for name, parser_name in PARSER_FIELD_NAMES.items():
+        target = expected.get(name, expected.get(parser_name))
+        if target is None:
+            continue
+        if name == "category" and expected_kind not in {
+            "purchase",
+            "transfer_out",
+        }:
+            continue
+        actual = original.get(name, original.get(parser_name))
+        yield name, _same_field(name, actual, target)
+
+
+def _ratio(correct, total, unit):
+    if not total:
+        return "нет данных"
+    if total % 10 == 1 and total % 100 != 11:
+        unit = "чека" if unit == "чеков" else "поля"
+    return f"{correct} из {total} {unit} ({correct / total:.0%})"
+
+
 def format_metrics(transactions) -> str:
-    expenses = [tx for tx in transactions if is_expense(tx)]
-    unchanged = sum(
-        not getattr(tx, "category_edited", False) for tx in expenses
+    count = transfers = tracked = unchanged = 0
+    legacy = legacy_unchanged = 0
+    times = []
+    checked = Counter()
+    correct = Counter()
+    for tx in transactions:
+        count += 1
+        transfers += operation_kind(tx) == "own_transfer"
+        duration = money(getattr(tx, "processing_time", None))
+        if duration > ZERO:
+            times.append(duration)
+
+        edits = getattr(tx, "edited_fields", None)
+        category_edited = getattr(tx, "category_edited", None)
+        if isinstance(edits, (list, tuple, set, frozenset)):
+            tracked += 1
+            unchanged += not (
+                EDITABLE_FIELDS.intersection(edits) or category_edited
+            )
+        elif category_edited is not None and is_expense(tx):
+            legacy += 1
+            legacy_unchanged += not category_edited
+
+        for name, matches in _checked_fields(tx):
+            checked[name] += 1
+            correct[name] += matches
+
+    timing = (
+        f"{median(times):.2f} с (замеров: {len(times)})"
+        if times
+        else "нет замеров"
     )
-    rate = f"{unchanged / len(expenses):.0%}" if expenses else "нет данных"
-    times = [
-        float(money(getattr(tx, "processing_time", 0))) for tx in transactions
+    fields = _ratio(
+        correct.total() - correct["category"],
+        checked.total() - checked["category"],
+        "полей",
+    )
+    categories = _ratio(correct["category"], checked["category"], "чеков")
+    lines = [
+        f"Операций: {count}",
+        f"Переводов между своими счетами: {transfers}",
+        f"Медианное время обработки: {timing}",
+        f"Без ручной правки: {_ratio(unchanged, tracked, 'чеков')}",
+        f"Верно извлечённые поля по разметке: {fields}",
+        f"Верная категория расхода по разметке: {categories}",
     ]
-    return (
-        f"Операций: {len(transactions)}\nПереводов:"
-        f" {sum(tx.is_transfer for tx in transactions)}\nМедианное время"
-        " обработки:"
-        f" {median_or_zero(times):.2f}"
-        f" с\nКатегория не исправлена пользователем: {rate}"
-    )
+    if tracked < count:
+        lines.append(f"Чеков без полной истории правок: {count - tracked}")
+    if legacy:
+        lines.append(
+            "Категория без правки (старые расходные чеки): "
+            + _ratio(legacy_unchanged, legacy, "чеков")
+        )
+    return "\n".join(lines)
 
 
 def period_bounds(
@@ -421,11 +577,12 @@ def format_comparison(current, previous) -> str:
 def time_series(transactions, weekly=False, tz=UTC) -> dict:
     groups = defaultdict(lambda: defaultdict(Decimal))
     for tx in transactions:
-        if is_financial(tx):
+        amount = signed_amount(tx)
+        if amount:
             day = transaction_date(tx, tz)
             if weekly:
                 day -= timedelta(days=day.weekday())
-            groups[tx.currency][day] += signed_amount(tx)
+            groups[tx.currency][day] += amount
     return {
         currency: dict(sorted(values.items()))
         for currency, values in sorted(groups.items())
@@ -476,7 +633,7 @@ def detect_subscriptions(
     today = today or local_today(tz)
     groups = defaultdict(list)
     for tx in transactions:
-        if is_expense(tx) and transaction_date(tx, tz) <= today:
+        if is_purchase(tx) and transaction_date(tx, tz) <= today:
             groups[
                 subscription_key(tx.merchant, tx.currency, tx.card_id)
             ].append(tx)
@@ -484,10 +641,10 @@ def detect_subscriptions(
     for key, values in groups.items():
         values.sort(key=lambda tx: (transaction_date(tx, tz), tx.id))
         last = values[-1]
-        amount = money(last.amount)
+        amount = signed_amount(last)
         tolerance = max(CENT, amount * Decimal("0.03"))
         matches = [
-            tx for tx in values if abs(money(tx.amount) - amount) <= tolerance
+            tx for tx in values if abs(signed_amount(tx) - amount) <= tolerance
         ]
         dates = sorted({transaction_date(tx, tz) for tx in matches})
         if len(dates) < 2:
@@ -540,7 +697,7 @@ def detect_subscriptions(
             continue
         first_match = min(transaction_date(tx, tz) for tx in matches)
         trial = any(
-            ZERO < money(tx.amount) < amount / 4
+            ZERO < signed_amount(tx) < amount / 4
             and 0 < (first_match - transaction_date(tx, tz)).days <= 35
             for tx in values
         )
@@ -582,7 +739,7 @@ class _RollingWindow:
         self.games = 0
 
     def update(self, tx, delta):
-        i = self.indices[money(tx.amount)]
+        i = self.indices[signed_amount(tx)]
         while i < len(self.tree):
             self.tree[i] += delta
             i += i & -i
@@ -613,13 +770,13 @@ def detect_anomalies(
         [
             tx
             for tx in transactions
-            if is_expense(tx) and transaction_date(tx, tz) <= today
+            if is_purchase(tx) and transaction_date(tx, tz) <= today
         ],
         key=lambda tx: (transaction_date(tx, tz), tx.id),
     )
     values = defaultdict(list)
     for tx in history:
-        values[(tx.currency, tx.card_id)].append(money(tx.amount))
+        values[(tx.currency, tx.card_id)].append(signed_amount(tx))
     windows = {key: _RollingWindow(amounts) for key, amounts in values.items()}
     acknowledged = set(acknowledged)
     result = []
@@ -635,7 +792,7 @@ def detect_anomalies(
         )
         if ready and tx.id not in acknowledged and (today - day).days <= 30:
             typical = window.typical()
-            if typical > ZERO and money(tx.amount) >= typical * 5:
+            if typical > ZERO and signed_amount(tx) >= typical * 5:
                 reasons.append(
                     "Сумма как минимум в 5 раз выше типичной для этой карты и"
                     " валюты."
@@ -656,7 +813,7 @@ def detect_anomalies(
                     "id": tx.id,
                     "merchant": tx.merchant,
                     "currency": tx.currency,
-                    "amount": str(money(tx.amount)),
+                    "amount": str(signed_amount(tx)),
                     "date": day.isoformat(),
                     "reasons": reasons,
                 }
@@ -853,7 +1010,7 @@ def cashback_estimate(transactions, cards, rules: list[dict], tz=UTC) -> dict:
             return ZERO, None
         i, rule = applicable[0]
         key = (i, transaction_date(tx, tz).strftime("%Y-%m"))
-        value = money(tx.amount) * money(rule["rate"]) / 100
+        value = signed_amount(tx) * money(rule["rate"]) / 100
         if rule.get("cap") is not None:
             value = min(value, max(ZERO, money(rule["cap"]) - used[key]))
         return value.quantize(CENT, rounding=ROUND_HALF_UP), key
@@ -861,7 +1018,7 @@ def cashback_estimate(transactions, cards, rules: list[dict], tz=UTC) -> dict:
     for tx in sorted(
         transactions, key=lambda tx: (transaction_date(tx, tz), tx.id)
     ):
-        if not is_expense(tx):
+        if not is_purchase(tx):
             continue
         value, key = reward(tx, tx.card_id, actual_used)
         if key is not None:

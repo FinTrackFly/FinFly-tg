@@ -44,8 +44,7 @@ from finfly.services.stats import (
     format_metrics,
     format_summary,
     get_options,
-    is_expense,
-    money,
+    is_purchase,
     owned,
     parse_cashback_rule,
     period_bounds,
@@ -385,7 +384,9 @@ async def show_security(message, user_id, transactions, options):
 
 def build_top_text(transactions, tz=None) -> str:
     tz = tz or user_timezone("+00:00")
-    currencies = sorted({tx.currency for tx in transactions if is_expense(tx)})
+    currencies = sorted(
+        {tx.currency for tx in transactions if is_purchase(tx)}
+    )
     lines = ["Крупнейшие покупки выбранного периода"]
     for currency in currencies:
         lines.append("\n" + currency)
@@ -393,17 +394,17 @@ def build_top_text(transactions, tz=None) -> str:
             [
                 tx
                 for tx in transactions
-                if is_expense(tx) and tx.currency == currency
+                if is_purchase(tx) and tx.currency == currency
             ],
-            key=lambda tx: (-money(tx.amount), tx.id),
+            key=lambda tx: (-signed_amount(tx), tx.id),
         )[:5]
         for number, tx in enumerate(largest, 1):
             lines.append(
                 f"{number}. {transaction_date(tx, tz):%d.%m.%Y} —"
-                f" {tx.merchant}: {display_money(tx.amount, currency)}"
+                f" {tx.merchant}: {display_money(signed_amount(tx), currency)}"
             )
     return (
-        "\n".join(lines) if currencies else "Расходов за выбранный период нет."
+        "\n".join(lines) if currencies else "Покупок за выбранный период нет."
     )
 
 
@@ -457,16 +458,19 @@ async def report(message, user_id, action, value=""):
     elif action == "merchants":
         lines = ["Магазины по сумме расходов", period_title(view)]
         for currency in sorted(summary.totals):
+            merchants = currency_groups(summary.by_merchant, currency)
+            if not merchants:
+                continue
             lines.append("\n" + currency)
             lines += [
                 f"{name}: {display_money(amount, currency)}"
-                for name, amount in currency_groups(
-                    summary.by_merchant, currency
-                )
+                for name, amount in merchants
             ]
         await send_text(
             message,
-            "\n".join(lines) if summary.totals else "Расходов нет.",
+            "\n".join(lines)
+            if len(lines) > 2
+            else "Расходов по магазинам нет.",
             back,
         )
     elif action == "forecast":
@@ -481,7 +485,7 @@ async def report(message, user_id, action, value=""):
             message,
             "Оценка расходов к концу текущего месяца: "
             + amounts_text(forecast)
-            + ".\nПо внесённым покупкам текущего месяца при сохранении темпа."
+            + ".\nПо расходам после возвратов при сохранении темпа."
             " Разовые покупки и неполная история могут сильно изменить"
             " результат. Применены выбранные фильтры.",
             back,
@@ -501,7 +505,7 @@ async def report(message, user_id, action, value=""):
             pages - 1,
         )
         lines = [
-            f"Покупки и возвраты · страница {page + 1}/{pages}",
+            f"Расходы и возвраты · страница {page + 1}/{pages}",
             period_title(view),
         ]
         for tx in expenses[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]:

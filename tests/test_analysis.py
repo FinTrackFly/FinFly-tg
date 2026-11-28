@@ -23,6 +23,7 @@ def tx(
     transfer=False,
     category="Продукты",
     added=None,
+    operation_type=None,
 ):
     return SimpleNamespace(
         id=i,
@@ -34,6 +35,7 @@ def tx(
         merchant=merchant,
         card_id=card,
         is_transfer=transfer,
+        operation_type=operation_type,
         category=category,
         description="",
         category_edited=False,
@@ -63,6 +65,73 @@ def test_only_transfers_still_visible():
         "Расходов за этот период нет" in text
         and "исключённых из расходов: 1" in text
     )
+
+
+def test_income_and_refund_change_balance_but_not_average_purchase():
+    rows = [
+        tx(1, amount=5000, operation_type="income", transfer=True),
+        tx(2, amount=1000, operation_type="transfer_in"),
+        tx(3, amount=400, operation_type="expense"),
+        tx(4, amount=700, operation_type="own_transfer"),
+    ]
+    before = s.build_summary(rows)
+    assert before.income == {"RUB": 6000}
+    assert before.totals == {"RUB": 400}
+    assert before.balance == {"RUB": 5600}
+    assert before.count == before.transfers == 1
+    rows.append(tx(5, amount=100, operation_type="refund"))
+    after = s.build_summary(rows)
+    assert after.totals == {"RUB": 300} and after.refunded == {"RUB": 100}
+    assert after.balance == {"RUB": 5700}
+    text = s.format_summary(after, [], "октябрь")
+    assert "Средний чек покупок: 400.00 ₽" in text
+    assert "Разница: +5 700.00 ₽" in text
+    assert s.time_series(rows) == {"RUB": {rows[0].purchase_date: 300}}
+    assert s.forecast_month(rows, date(2026, 10, 10)) == {"RUB": 930}
+
+
+def test_outgoing_transfer_and_income_only_currency():
+    rows = [
+        tx(
+            1, amount=-80, merchant="Получатель", operation_type="transfer_out"
+        ),
+        tx(2, amount=-20, operation_type="expense"),
+        tx(3, amount=30, currency="USD", operation_type="income"),
+    ]
+    summary = s.build_summary(rows)
+    assert summary.income == {"USD": 30}
+    assert summary.totals == {"RUB": 100}
+    assert summary.balance == {"RUB": -100, "USD": 30}
+    assert summary.by_category["Продукты"] == {"RUB": 100}
+    assert summary.gross == {"RUB": 20}
+    assert "Получатель" not in summary.by_merchant
+    text = s.format_summary(summary, [], "тест")
+    assert "Средний чек покупок: 20.00 ₽" in text
+    assert "Разница: -100.00 ₽" in text and "Разница: +30.00 $" in text
+    assert s.build_summary(rows[:1]).count == 0
+    assert "Расходов за этот период нет" not in s.format_summary(
+        s.build_summary(rows[:1]), [], "тест"
+    )
+
+
+def test_explicit_unknown_type_never_becomes_a_purchase():
+    row = tx(operation_type="unclassified")
+    summary = s.build_summary([row])
+    assert summary.unknown == 1 and not summary.totals and not summary.income
+    assert not s.is_expense(row) and not s.is_refund(row)
+    assert "вне итогов: 1" in s.format_summary(summary, [], "тест")
+
+
+@pytest.mark.parametrize(
+    "kind", ["income", "transfer_in", "transfer_out", "refund", "own_transfer"]
+)
+def test_repeated_non_purchases_are_not_subscriptions(kind):
+    rows = subscription_rows(
+        [date(2026, 9, 1), date(2026, 10, 1), date(2026, 11, 1)]
+    )
+    for row in rows:
+        row.operation_type = kind
+    assert not s.detect_subscriptions(rows, date(2026, 11, 1))
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), "bad", None])
@@ -586,11 +655,126 @@ def test_svg_accessibility_and_refund_bar():
 def test_legacy_metrics_and_unchanged_comparison():
     item = tx()
     del item.category_edited, item.processing_time
-    assert "0.00 с" in s.format_metrics([item])
+    metrics = s.format_metrics([item])
+    assert "Медианное время обработки: нет замеров" in metrics
+    assert "Без ручной правки: нет данных" in metrics
     summary = s.build_summary([item])
     assert "Изменений по категориям нет" in s.format_comparison(
         summary, summary
     )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "merchant",
+        "amount",
+        "currency",
+        "purchase_date",
+        "operation_type",
+        "category",
+        "total",
+        "date",
+    ],
+)
+def test_any_key_edit_counts_once_per_receipt_and_legacy_is_separate(field):
+    clean, edited, multiple, legacy_clean, legacy_edited = [
+        tx(i) for i in range(5)
+    ]
+    clean.edited_fields = []
+    edited.edited_fields = [field]
+    multiple.edited_fields = ["merchant", "category", "amount"]
+    multiple.category_edited = legacy_edited.category_edited = True
+    text = s.format_metrics(
+        [clean, edited, multiple, legacy_clean, legacy_edited]
+    )
+    assert "Без ручной правки: 1 из 3 чеков (33%)" in text
+    assert "без полной истории правок: 2" in text
+    assert "старые расходные чеки): 1 из 2 чеков (50%)" in text
+
+
+def test_metrics_time_only_uses_positive_finite_measurements():
+    rows = []
+    for duration in [
+        None,
+        0,
+        -1,
+        float("nan"),
+        float("inf"),
+        "пусто",
+        5.3,
+        6.5,
+    ]:
+        row = tx()
+        row.processing_time = duration
+        rows.append(row)
+    assert "5.90 с (замеров: 2)" in s.format_metrics(rows)
+    assert "Медианное время обработки: нет замеров" in s.format_metrics([])
+
+
+def test_accuracy_uses_original_fields_and_only_annotated_receipts():
+    first, second, income, unlabeled = [tx(i) for i in range(4)]
+    first.merchant = "Пятёрочка"
+    first.expected_fields = dict(
+        merchant="Пятёрочка",
+        amount=400,
+        currency="RUB",
+        operation_type="expense",
+        purchase_date=date(2026, 11, 1),
+        category="Продукты",
+    )
+    first.extracted_fields = dict(
+        merchant="УДО",
+        total="400.00",
+        currency="rub",
+        operation_type="purchase",
+        category="Другое",
+    )
+    second.expected_fields = dict(
+        amount=100, operation_type="purchase", category="Продукты"
+    )
+    second.extracted_fields = second.expected_fields.copy()
+    income.expected_fields = {
+        "operation_type": "income",
+        "category": "Стипендия",
+    }
+    income.extracted_fields = income.expected_fields.copy()
+    text = s.format_metrics([first, second, income, unlabeled])
+    assert "Верно извлечённые поля по разметке: 6 из 8 полей (75%)" in text
+    assert "Верная категория расхода по разметке: 1 из 2 чеков (50%)" in text
+    assert (
+        "Верно извлечённые поля по разметке: нет данных"
+        in s.format_metrics([unlabeled])
+    )
+
+
+@pytest.mark.asyncio
+async def test_corrected_purchase_moves_between_months(database):
+    from finfly.db.requests import add_transaction, update_transaction
+
+    row = await add_transaction(
+        user_id=1,
+        merchant="УДО",
+        amount=450,
+        currency="RUB",
+        category="Продукты",
+        purchase_date=date(2026, 10, 31),
+    )
+    november = date(2026, 11, 1)
+    assert s.build_summary(
+        await s.load_transactions(1, end=november)
+    ).totals == {"RUB": 450}
+    await update_transaction(
+        1,
+        row.id,
+        merchant="Пятёрочка",
+        amount=400,
+        purchase_date=november,
+    )
+    assert not await s.load_transactions(1, end=november)
+    summary = s.build_summary(await s.load_transactions(1, start=november))
+    assert summary.by_merchant == {"Пятёрочка": {"RUB": 400}}
+    assert summary.totals == {"RUB": 400}
 
 
 @pytest.mark.asyncio
