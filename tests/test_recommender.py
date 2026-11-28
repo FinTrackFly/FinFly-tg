@@ -132,6 +132,121 @@ async def test_empty_history_does_not_call_model(database, inputs, llm):
 
 
 @pytest.mark.asyncio
+async def test_corrected_transfer_leaves_only_current_expenses(
+    database, inputs, llm
+):
+    receipt, transfer = inputs[:2]
+    receipt.amount = 400
+    transfer.amount = 1000
+    transfer.category = "Переводы"
+    transfer.operation_type = "expense"
+    original = await r.generate_advice(1)
+    assert "Переводы" in original.render()
+    assert "1 000.00 ₽" not in original.render()
+    assert "1 000.00 ₽" in original.explanation()
+    assert original.actions[0]["evidence"] not in original.actions[0]["detail"]
+    assert await r.current_saved_advice(1, original.button_token)
+    assert llm.await_count == 1
+
+    transfer.operation_type = "transfer_in"
+    assert await r.current_saved_advice(1, original.button_token) is None
+    updated = await r.generate_advice(1)
+    assert "400.00 ₽" in updated.explanation()
+    assert "Переводы" not in updated.render(True)
+    assert "1 000.00 ₽" not in updated.explanation()
+    assert updated.button_token != original.button_token
+
+    receipt.operation_type = "income"
+    assert await r.generate_advice(1) is None
+    assert (await s.get_options(1)).get("last_advice") is None
+    assert llm.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_outgoing_transfer_alone_is_an_expense(database, inputs, llm):
+    inputs[:] = [
+        tx(amount=700, day=date(2026, 10, 25), operation_type="transfer_out")
+    ]
+    result = await r.generate_advice(1)
+    assert "700.00 ₽" in result.explanation()
+    assert "одна покупка" not in result.render(True)
+
+
+@pytest.mark.asyncio
+async def test_same_data_new_selection_has_its_own_buttons(
+    database, inputs, llm
+):
+    inputs[1].category = "Транспорт"
+    first = await r.generate_advice(1)
+
+    async def choose_second(client, messages):
+        candidates = json.loads(messages[-1].content)["candidates"]
+        return SimpleNamespace(text=json.dumps({"ids": [candidates[1]["id"]]}))
+
+    llm.side_effect = choose_second
+    second = await r.generate_advice(1, force=True)
+    assert first.fingerprint == second.fingerprint
+    assert first.button_token != second.button_token
+    assert await r.current_saved_advice(1, first.button_token) is None
+    assert await r.current_saved_advice(1, second.button_token)
+    assert llm.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_old_button_cannot_clear_concurrently_refreshed_advice(
+    database, inputs, llm, monkeypatch
+):
+    original = await r.generate_advice(1)
+    inputs[0].amount = 400
+    reading, resume = asyncio.Event(), asyncio.Event()
+
+    async def load(*args, **kwargs):
+        if not reading.is_set():
+            reading.set()
+            await resume.wait()
+        return inputs
+
+    monkeypatch.setattr(r, "load_transactions", load)
+    old_button = asyncio.create_task(
+        r.current_saved_advice(1, original.button_token)
+    )
+    await asyncio.wait_for(reading.wait(), timeout=2)
+    try:
+        refreshed = await r.generate_advice(1)
+    finally:
+        resume.set()
+    assert await old_button is None
+    assert await r.current_saved_advice(1, refreshed.button_token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_purchase", [False, True])
+async def test_receipt_corrected_while_model_answers(
+    database, inputs, llm, keep_purchase
+):
+    inputs[0].amount = 1000
+    inputs[1].amount = 400
+    await r.generate_advice(1)
+
+    async def correct_receipts(client, messages):
+        inputs[0].operation_type = "income"
+        if not keep_purchase:
+            inputs[1].operation_type = "transfer_in"
+        return SimpleNamespace(text='{"ids":["a0"]}')
+
+    llm.side_effect = correct_receipts
+    result = await r.generate_advice(1, force=True)
+    saved = (await s.get_options(1)).get("last_advice")
+    if keep_purchase:
+        assert "400.00 ₽" in result.explanation()
+        assert "1 400.00 ₽" not in result.explanation()
+        assert r.AdviceResult.from_saved(saved).actions == result.actions
+    else:
+        assert result is None and saved is None
+    assert llm.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_timeout_and_bad_response_have_factual_fallback(
     database, inputs, llm, monkeypatch
 ):
@@ -167,7 +282,7 @@ async def test_protected_category_and_user_notes(database, inputs, llm):
         {"schema_version": 1},
         {"schema_version": 99},
         {
-            "schema_version": 1,
+            "schema_version": r.CACHE_SCHEMA_VERSION,
             "title": "old",
             "actions": [],
             "fingerprint": 123,

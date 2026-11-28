@@ -21,6 +21,7 @@ from finfly.services.stats import (
     cashback_estimate,
     comparison_rows,
     detect_subscriptions,
+    discard_saved_advice,
     display_money,
     get_options,
     owned,
@@ -32,7 +33,7 @@ from finfly.services.stats import (
 logger = logging.getLogger(__name__)
 ADVICE_TIMEOUT = 20
 MAX_ADVICE_ITEMS = 3
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 GOALS = {
     "general": "Разобраться в расходах",
     "save": "Снизить расходы",
@@ -89,7 +90,7 @@ class AdviceResult:
                 not isinstance(action, dict)
                 or not all(
                     isinstance(action.get(key), str)
-                    for key in ("title", "detail", "evidence")
+                    for key in ("id", "title", "detail", "evidence")
                 )
                 for action in result.actions
             ):
@@ -98,14 +99,20 @@ class AdviceResult:
         except (KeyError, TypeError, ValueError):
             return None
 
+    @property
+    def button_token(self) -> str:
+        # При обновлении модель может выбрать другие действия по тем же данным.
+        action_ids = [action["id"] for action in self.actions]
+        return _digest([self.fingerprint, action_ids])[:16]
+
     def render(self, detailed=False) -> str:
         lines = [self.title]
         if self.note:
             lines += [self.note, ""]
         for index, action in enumerate(self.actions, 1):
             lines.append(f"{index}. {action['title']}")
-            lines.append(action["detail"])
             if detailed:
+                lines.append(action["detail"])
                 lines.append("Основание: " + action["evidence"])
             lines.append("")
         return "\n".join(lines).strip()
@@ -114,6 +121,12 @@ class AdviceResult:
         return "Почему предложены эти действия:\n\n" + "\n\n".join(
             f"{a['title']}\n{a['evidence']}" for a in self.actions
         )
+
+
+def _digest(data) -> str:
+    return hashlib.sha256(
+        json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
 
 
 def make_candidates(
@@ -146,38 +159,23 @@ def make_candidates(
         )
 
     for row in comparison_rows(current, previous):
-        if row["change"] <= ZERO:
+        if row["change"] <= ZERO or row["now"] <= ZERO:
             continue
         category, currency = row["category"], row["currency"]
         evidence = (
-            f"{category}: {display_money(row['before'], currency)} → "
-            f"{display_money(row['now'], currency)}. "
-            f"Изменение: {display_money(row['change'], currency)}."
+            f"За последние 30 дней на «{category}» ушло"
+            f" {display_money(row['now'], currency)}, за предыдущие 30 дней —"
+            f" {display_money(row['before'], currency)}."
+            f" Расходы выросли на {display_money(row['change'], currency)}"
         )
         if row["percent"] is not None:
-            evidence += f" Рост {row['percent']:.1f}%."
-        else:
-            evidence += (
-                " В прошлом периоде записей нет; процент роста не"
-                " рассчитывается."
-            )
-        count = current.category_counts.get(category, 0)
-        detail = evidence
-        if count == 1:
-            detail += (
-                " Это одна покупка: проверь, разовая ли она, прежде чем менять"
-                " привычки."
-            )
-        else:
-            detail += (
-                " Открой покупки этой категории и выбери, какие расходы можно"
-                " сократить."
-            )
+            evidence += f" ({row['percent']:.1f}%)"
         add(
             "changes",
-            f"Проверь изменение расходов: {category}",
-            detail,
-            evidence,
+            f"Проверь, почему выросли расходы на «{category}»",
+            "Открой операции этой категории и проверь, какие траты были"
+            " разовыми.",
+            evidence + ".",
             category,
             currency,
         )
@@ -199,9 +197,7 @@ def make_candidates(
             add(
                 "save",
                 f"Начни проверку расходов с категории «{category}»",
-                evidence
-                + " Просмотри покупки и выбери одну необязательную трату, от"
-                " которой готов отказаться.",
+                "Просмотри операции и выбери трату, которую готов сократить.",
                 evidence,
                 category,
                 currency,
@@ -220,21 +216,16 @@ def make_candidates(
             f" {display_money(sub['amount'], sub['currency'])},"
             f" {sub['cadence']}; найдено {sub['count']} повторений."
         )
-        detail = (
-            evidence
-            + " Проверь условия сервиса. Если подписка не нужна — отмени её в"
-            " сервисе или через банк; если нужна — отметь «Важна» в"
-            " /subscriptions."
-        )
         if sub["trial"]:
-            detail += (
+            evidence += (
                 " Перед регулярными списаниями найден меньший платёж —"
                 " возможно, пробный период."
             )
         add(
             "subscriptions",
             f"Проверь подписку «{sub['merchant']}»",
-            detail,
+            "Проверь условия сервиса. Нужную подписку отметь в /subscriptions,"
+            " а для ненужной проверь порядок отмены.",
             evidence,
             sub["category"],
             sub["currency"],
@@ -256,8 +247,8 @@ def make_candidates(
             add(
                 "cashback",
                 "Проверь условия расчёта кэшбэка",
+                "Уточни правила банка для этих операций.",
                 str(error),
-                "Автоматическая оценка для этих данных не строится.",
             )
             estimate = {"planned": {}, "actual": {}, "allocation": {}}
         for currency, value in estimate["planned"].items():
@@ -276,8 +267,7 @@ def make_candidates(
                 add(
                     "cashback",
                     "Проверь выбор карты для следующих покупок",
-                    evidence
-                    + " Расчётный вариант: "
+                    "Расчётный вариант: "
                     + "; ".join(plan)
                     + ". Это оценка по твоим правилам; проверь исключения и"
                     " условия банка.",
@@ -368,10 +358,17 @@ def rank_candidates(candidates, goal, question=False):
     return result[:40]
 
 
-async def generate_advice(
-    user_id: int, *, force=False, question=""
-) -> AdviceResult | None:
-    options = await get_options(user_id)
+@dataclass
+class _AdviceInputs:
+    goal: str
+    candidates: list[dict]
+    fingerprint: str
+    purchases: int
+
+
+async def _advice_inputs(
+    user_id, options, question=""
+) -> _AdviceInputs | None:
     tz = user_timezone(options.get("timezone", "+00:00"))
     today = local_today(tz, utc_now())
     transactions = owned(
@@ -383,28 +380,24 @@ async def generate_advice(
         ),
         user_id,
     )
-    cards = [
-        card for card in await get_cards(user_id) if card.user_id == user_id
-    ]
     view = {"period": "30", "timezone": options.get("timezone", "+00:00")}
     current = build_summary(
         select_transactions(transactions, view, today, user_id=user_id)
-    )
-    previous = build_summary(
-        select_transactions(
-            transactions, view, today, user_id=user_id, previous=True
-        )
     )
     goal = options.get("goal", "general")
     if goal not in GOALS:
         goal = "general"
     subscriptions = detect_subscriptions(transactions, today, tz)
-    if (
-        not current.count
-        and not current.refunds
-        and not (goal == "subscriptions" and subscriptions)
-    ):
+    if not current.totals and not (goal == "subscriptions" and subscriptions):
         return None
+    previous = build_summary(
+        select_transactions(
+            transactions, view, today, user_id=user_id, previous=True
+        )
+    )
+    cards = [
+        card for card in await get_cards(user_id) if card.user_id == user_id
+    ]
     candidates = make_candidates(
         current,
         previous,
@@ -417,7 +410,7 @@ async def generate_advice(
     )
     if question:
         for index, row in enumerate(comparison_rows(current, previous)):
-            detail = (
+            evidence = (
                 f"{row['category']}:"
                 f" {display_money(row['before'], row['currency'])} →"
                 f" {display_money(row['now'], row['currency'])}; изменение"
@@ -428,11 +421,9 @@ async def generate_advice(
                     "id": f"f{index}",
                     "kind": "fact",
                     "title": f"Данные: {row['category']}",
-                    "detail": detail,
-                    "evidence": (
-                        "Два соседних периода по 30 календарных дней; возвраты"
-                        " учтены."
-                    ),
+                    "detail": "Сравни расходы за два соседних периода по"
+                    " 30 дней с учётом возвратов.",
+                    "evidence": evidence,
                 }
             )
     candidates = rank_candidates(candidates, goal, bool(question))
@@ -463,25 +454,44 @@ async def generate_advice(
         "count": current.count,
         "refunds": current.refunds,
     }
-    # Кэш меняется только при изменении фактов анализа и настроек.
-    fingerprint = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
-    ).hexdigest()
+    return _AdviceInputs(goal, candidates, _digest(payload), current.count)
+
+
+async def current_saved_advice(
+    user_id: int, token: str
+) -> AdviceResult | None:
+    """Проверяет кнопку по текущим фактам без обращения к нейросети."""
+    options = await get_options(user_id)
+    saved = AdviceResult.from_saved(options.get("last_advice"))
+    if saved is None or saved.button_token != token:
+        return None
+    inputs = await _advice_inputs(user_id, options)
+    if inputs is None or inputs.fingerprint != saved.fingerprint:
+        await discard_saved_advice(user_id, options["last_advice"])
+        return None
+    return saved
+
+
+async def generate_advice(
+    user_id: int, *, force=False, question=""
+) -> AdviceResult | None:
+    options = await get_options(user_id)
+    inputs = await _advice_inputs(user_id, options, question)
+    if inputs is None:
+        await discard_saved_advice(user_id, options.get("last_advice"))
+        return None
     saved = AdviceResult.from_saved(options.get("last_advice"))
     if (
         not force
         and not question
         and saved
-        and saved.fingerprint == fingerprint
+        and saved.fingerprint == inputs.fingerprint
     ):
         saved.cached = True
         return saved
+    candidates, goal = inputs.candidates, inputs.goal
     selected = candidates[:MAX_ADVICE_ITEMS]
     notes = []
-    if current.count < 5:
-        notes.append(
-            "Данных пока мало: выводы относятся только к внесённым покупкам."
-        )
     if not allow_action("llm", user_id, interval=15):
         notes.append(
             "Повторный запрос к нейросети возможен через 15 секунд. Пока"
@@ -535,19 +545,7 @@ async def generate_advice(
                 "Не удалось получить ответ нейросети. Показаны расчётные"
                 " подсказки."
             )
-    if question:
-        notes.append(
-            "Ответ основан на доступных фактах; подробности каждого вывода"
-            " указаны ниже."
-        )
-    result = AdviceResult(
-        title=f"Рекомендации: {GOALS[goal]}",
-        actions=selected,
-        fingerprint=fingerprint,
-        goal=goal,
-        note="\n".join(notes),
-    )
-    # Повторное чтение намеренно: важную подписку могли отметить во время LLM.
+    # Пока модель отвечала, пользователь мог изменить настройки или сам чек.
     latest = await get_options(user_id)
     old_signature, new_signature = (
         preference_signature(options),
@@ -585,6 +583,22 @@ async def generate_advice(
             + ", ".join(changed_labels)
             + ". Открой /advice заново.",
         )
+    latest_inputs = await _advice_inputs(user_id, latest, question)
+    if latest_inputs is None:
+        await discard_saved_advice(user_id, latest.get("last_advice"))
+        return None
+    if latest_inputs.fingerprint != inputs.fingerprint:
+        selected = latest_inputs.candidates[:MAX_ADVICE_ITEMS]
+        notes = ["Операции изменились. Советы пересчитаны по свежим данным."]
+    if latest_inputs.purchases < 5:
+        notes.append("Данных пока мало. Выводы относятся к внесённым тратам.")
+    result = AdviceResult(
+        title=f"Рекомендации: {GOALS[goal]}",
+        actions=selected,
+        fingerprint=latest_inputs.fingerprint,
+        goal=goal,
+        note="\n".join(notes),
+    )
     if not question:
         await set_option(user_id, "last_advice", asdict(result))
     return result

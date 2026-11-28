@@ -26,6 +26,7 @@ from finfly.db.requests import get_transactions_since
 from finfly.services.agents.recommender import (
     AdviceResult,
     GOALS,
+    current_saved_advice,
     generate_advice,
 )
 from finfly.services.stats import (
@@ -42,6 +43,8 @@ logger = logging.getLogger(__name__)
 pending_advice: dict[int, tuple[asyncio.Task, str]] = {}
 TOTAL_TIMEOUT = 30
 PREFERENCE_PAGE_SIZE = 12
+BACK_TO_MORE = ("Назад", "more", "")
+BACK_TO_ADVICE = ("Назад", "result", "")
 
 
 class AdviceAction(CallbackData, prefix="adv"):
@@ -71,23 +74,32 @@ def keyboard(user_id, buttons, columns=2):
 def result_menu(user_id, result):
     if not result.fingerprint:
         return keyboard(
-            user_id, [("Обновить", "retry", ""), ("Выбрать цель", "goals", "")]
+            user_id, [("Обновить", "retry", ""), ("Ещё", "more", "")]
         )
-    token = result.fingerprint[:16]
     return keyboard(
         user_id,
         [
-            ("Кратко", "short", token),
-            ("Подробнее", "long", token),
-            ("Почему такой совет?", "why", token),
-            ("Задать вопрос", "ask", ""),
-            ("Полезно 👍", "up", token),
-            ("Не полезно 👎", "down", token),
+            ("Почему?", "why", result.button_token),
             ("Обновить", "retry", ""),
-            ("Выбрать цель", "goals", ""),
-            ("Мои предпочтения", "preferences", ""),
+            ("Ещё", "more", result.button_token),
         ],
     )
+
+
+def more_menu(user_id, token):
+    buttons = [
+        ("Выбрать цель", "goals", ""),
+        ("Мои предпочтения", "preferences", ""),
+        ("Задать вопрос", "ask", ""),
+    ]
+    if token:
+        buttons += [
+            ("Кратко", "short", token),
+            ("Подробнее", "long", token),
+            ("Полезно 👍", "up", token),
+            ("Не полезно 👎", "down", token),
+        ]
+    return keyboard(user_id, buttons + [BACK_TO_ADVICE])
 
 
 async def send_text(message, text, reply_markup=None):
@@ -117,11 +129,11 @@ async def produce_advice(message, user_id, token, *, force=False, question=""):
             )
         if result is None:
             await reply.edit_text(
-                "За последние 30 дней нет расходов. Добавь покупки и повтори"
-                " запрос.",
+                "За последние 30 дней нет расходов. Добавь покупку, чтобы"
+                " получить рекомендации.",
                 parse_mode=None,
                 reply_markup=keyboard(
-                    user_id, [("Выбрать цель", "goals", "")], 1
+                    user_id, [("Обновить", "retry", ""), ("Ещё", "more", "")]
                 ),
             )
             return
@@ -143,7 +155,7 @@ async def produce_advice(message, user_id, token, *, force=False, question=""):
                 user_id,
                 [
                     ("Ещё вопрос", "ask", ""),
-                    ("Обновить рекомендации", "retry", ""),
+                    BACK_TO_ADVICE,
                 ],
             )
         )
@@ -265,10 +277,10 @@ async def show_preferences(message, user_id, page=0):
         ]
     ]
     if page:
-        buttons.append(("← Назад", "prefpage", page - 1))
+        buttons.append(("← Ранее", "prefpage", page - 1))
     if page + 1 < pages:
         buttons.append(("Далее →", "prefpage", page + 1))
-    buttons.append(("К рекомендациям", "retry", ""))
+    buttons.append(BACK_TO_MORE)
     await send_text(
         message,
         text + f"\nКатегории · страница {page + 1}/{pages}",
@@ -302,17 +314,25 @@ async def advice_action(
             await send_text(message, "Этот запрос уже завершён.")
         return
     await state.clear()
-    if action == "retry":
-        await run_advice(message, user_id, force=True)
+    if action in {"retry", "result"}:
+        await run_advice(message, user_id, force=action == "retry")
         return
-    options = await get_options(user_id)
-    if action == "goals":
+    if action == "more":
+        if not value:
+            options = await get_options(user_id)
+            saved = AdviceResult.from_saved(options.get("last_advice"))
+            value = saved.button_token if saved else ""
+        await send_text(
+            message, "Ещё о рекомендациях", more_menu(user_id, value)
+        )
+    elif action == "goals":
         await send_text(
             message,
             "Что разобрать?",
             keyboard(
                 user_id,
-                [(label, "goal", key) for key, label in GOALS.items()],
+                [(label, "goal", key) for key, label in GOALS.items()]
+                + [BACK_TO_MORE],
                 1,
             ),
         )
@@ -330,6 +350,7 @@ async def advice_action(
         except ValueError as error:
             await send_text(message, str(error))
     elif action == "protect":
+        options = await get_options(user_id)
         transactions = owned(await get_transactions_since(user_id), user_id)
         categories = {
             stable_key(category): category
@@ -337,7 +358,11 @@ async def advice_action(
             | set(options.get("protected_categories", []))
         }
         if value not in categories:
-            await send_text(message, "Категория больше не найдена.")
+            await send_text(
+                message,
+                "Категория больше не найдена.",
+                keyboard(user_id, [("Назад", "preferences", "")], 1),
+            )
             return
         protected = set(options.get("protected_categories", []))
         category = categories[value]
@@ -355,6 +380,7 @@ async def advice_action(
             "Напиши пожелания к советам (до 1000 символов). Для строгого"
             " запрета экономить на категории используй её кнопку. Отмена:"
             " /analysis_cancel",
+            keyboard(user_id, [("Назад", "preferences", "")], 1),
         )
     elif action == "clearprefs":
         await set_option(user_id, "preferences", "")
@@ -366,12 +392,15 @@ async def advice_action(
             message,
             "Задай вопрос о своих расходах. Например: «Что изменилось в"
             " расходах на продукты?» Отмена: /analysis_cancel",
+            keyboard(user_id, [BACK_TO_MORE], 1),
         )
-    else:
-        result = AdviceResult.from_saved(options.get("last_advice"))
-        if result is None or result.fingerprint[:16] != value:
+    elif action in {"short", "long", "why", "up", "down"}:
+        result = await current_saved_advice(user_id, value)
+        if result is None:
             await send_text(
-                message, "Рекомендации обновились. Открой /advice заново."
+                message,
+                "Этот совет устарел. Открой /advice или обнови рекомендации.",
+                keyboard(user_id, [("Обновить", "retry", "")], 1),
             )
             return
         if action in {"short", "long"}:
@@ -382,14 +411,26 @@ async def advice_action(
                 result_menu(user_id, result),
             )
         elif action == "why":
-            await send_text(message, result.explanation())
+            await send_text(
+                message,
+                result.explanation(),
+                keyboard(user_id, [BACK_TO_ADVICE], 1),
+            )
         elif action in {"up", "down"}:
             await set_option(
                 user_id,
                 "feedback:last",
-                {"fingerprint": result.fingerprint, "rating": action},
+                {
+                    "fingerprint": result.fingerprint,
+                    "token": value,
+                    "rating": action,
+                },
             )
-            await send_text(message, "Оценка сохранена. Спасибо!")
+            await send_text(
+                message,
+                "Оценка сохранена. Спасибо!",
+                keyboard(user_id, [BACK_TO_MORE], 1),
+            )
 
 
 @router_advice.message(Command("preferences"))
@@ -431,7 +472,9 @@ async def ask_command(
     if not command.args:
         await state.set_state(AdviceInput.question)
         await send_text(
-            message, "Напиши вопрос о своих расходах. Отмена: /analysis_cancel"
+            message,
+            "Напиши вопрос о своих расходах. Отмена: /analysis_cancel",
+            keyboard(message.from_user.id, [BACK_TO_MORE], 1),
         )
         return
     if len(command.args) > 1000:

@@ -62,7 +62,42 @@ router_stats = Router()
 PAGE_SIZE = 8
 FILTER_PAGE_SIZE = 12
 EXPORT_LIMIT = 20_000
-BACK = ("← В меню", "menu", "")
+
+
+def back_to(section):
+    return ("Назад", section, "")
+
+
+SECTIONS = {
+    "menu": [
+        ("Период", "periods", ""),
+        ("Фильтры", "filters", ""),
+        ("Отчёты", "reports", ""),
+        ("Ещё", "more", ""),
+    ],
+    "reports": [
+        ("Сравнить", "compare", ""),
+        ("Список расходов", "details", 0),
+        ("По дням", "daily", ""),
+        ("По неделям", "weekly", ""),
+        ("График", "chart", ""),
+        ("Диаграмма категорий", "categories", ""),
+        ("Крупнейшие покупки", "top", ""),
+        ("Магазины", "merchants", ""),
+        ("Прогноз месяца", "forecast", ""),
+        ("Экспорт", "export", ""),
+        back_to("menu"),
+    ],
+    "more": [
+        ("Проверить операции", "security", ""),
+        ("Подписки", "subscriptions", ""),
+        ("Условия кэшбэка", "cashback", ""),
+        ("Часовой пояс", "timezone", ""),
+        ("Метрики", "metrics", ""),
+        ("Все команды", "help", ""),
+        back_to("menu"),
+    ],
+}
 
 HELP = """Аналитика FinFly
 /timezone — часовой пояс для времени добавления операций
@@ -137,29 +172,8 @@ def keyboard(user_id: int, buttons: list[tuple], columns=2):
     return builder.as_markup()
 
 
-def menu(user_id):
-    return keyboard(
-        user_id,
-        [
-            ("Период", "periods", ""),
-            ("Фильтры", "filters", ""),
-            ("Сравнить", "compare", ""),
-            ("Покупки", "details", 0),
-            ("По дням", "daily", ""),
-            ("По неделям", "weekly", ""),
-            ("График", "chart", ""),
-            ("Категории: диаграмма", "categories", ""),
-            ("Крупнейшие покупки", "top", ""),
-            ("Магазины", "merchants", ""),
-            ("Прогноз месяца", "forecast", ""),
-            ("Экспорт", "export", ""),
-            ("Проверить операции", "security", ""),
-            ("Подписки", "subscriptions", ""),
-            ("Условия кэшбэка", "cashback", ""),
-            ("Часовой пояс", "timezone", ""),
-            ("Все команды", "help", ""),
-        ],
-    )
+def menu(user_id, section="menu"):
+    return keyboard(user_id, SECTIONS[section])
 
 
 async def send_text(message, text, reply_markup=None):
@@ -216,22 +230,7 @@ async def show_stats(message, user_id):
         text += "\n\nФильтры: " + "; ".join(active)
     text += "\n\nУчёт по дате покупки; если её нет — по времени добавления."
     text += f" Часовой пояс: UTC{view['timezone']} (изменить: /timezone)."
-    markup = menu(user_id)
-    clear_buttons = [
-        ("✕ " + label, "unfilter", key)
-        for key, label in (
-            ("category", "Категория"),
-            ("currency", "Валюта"),
-            ("card_id", "Карта"),
-            ("merchant", "Магазин"),
-        )
-        if key in view
-    ]
-    if clear_buttons:
-        markup.inline_keyboard += keyboard(
-            user_id, clear_buttons
-        ).inline_keyboard
-    await send_text(message, text, markup)
+    await send_text(message, text, menu(user_id))
 
 
 async def build_stats_text(user_id: int, days: int) -> str:
@@ -297,6 +296,7 @@ async def show_subscriptions(
             message,
             "Регулярных списаний пока не обнаружено. Для месячной подписки"
             " нужны хотя бы два похожих платежа в разные месяцы.",
+            keyboard(user_id, [back_to("more")], 1),
         )
     for sub in subscriptions:
         status = options.get("subscription:" + sub["key"], "review")
@@ -329,10 +329,9 @@ async def show_subscriptions(
             ]
         else:
             buttons = [("Вернуть на проверку", "review", sub["key"])]
-        await send_text(message, text, keyboard(user_id, buttons, 1))
-    await send_text(
-        message, "Раздел анализа расходов", keyboard(user_id, [BACK], 1)
-    )
+        await send_text(
+            message, text, keyboard(user_id, buttons + [back_to("more")], 1)
+        )
 
 
 async def show_security(message, user_id, transactions, options):
@@ -377,7 +376,9 @@ async def show_security(message, user_id, transactions, options):
         message,
         "Регулярные списания проверяются отдельно в списке подписок.",
         keyboard(
-            user_id, [("Проверить подписки", "subscriptions", ""), BACK], 1
+            user_id,
+            [("Проверить подписки", "subscriptions", ""), back_to("more")],
+            1,
         ),
     )
 
@@ -411,13 +412,23 @@ def build_top_text(transactions, tz=None) -> str:
 async def report(message, user_id, action, value=""):
     options = await get_options(user_id)
     view = read_view(options)
+    if action == "compare" and view.get("period") == "all":
+        await send_text(
+            message,
+            "Для сравнения выбери ограниченный период.",
+            keyboard(user_id, [("Период", "periods", ""), back_to("reports")]),
+        )
+        return
     tz = user_timezone(view["timezone"])
     transactions, cards = await data_for(
         user_id, view if action != "metrics" else None, action
     )
     selected = select_transactions(transactions, view, user_id=user_id)
     summary = build_summary(selected)
-    back = keyboard(user_id, [BACK], 1)
+    parent = {"metrics": "more", "csv": "export", "xlsx": "export"}.get(
+        action, "reports"
+    )
+    back = keyboard(user_id, [back_to(parent)], 1)
     if action == "compare":
         previous = build_summary(
             select_transactions(
@@ -519,11 +530,13 @@ async def report(message, user_id, action, value=""):
             lines.append("По выбранным фильтрам операций нет.")
         buttons = []
         if page:
-            buttons.append(("← Назад", "details", page - 1))
+            buttons.append(("← Ранее", "details", page - 1))
         if page + 1 < pages:
             buttons.append(("Далее →", "details", page + 1))
         await send_text(
-            message, "\n\n".join(lines), keyboard(user_id, buttons + [BACK])
+            message,
+            "\n\n".join(lines),
+            keyboard(user_id, buttons + [back_to("reports")]),
         )
     elif action in {"chart", "categories"}:
         groups = (
@@ -604,6 +617,25 @@ async def report(message, user_id, action, value=""):
 
 
 async def filters_menu(message, user_id, choice="", page=0):
+    if not choice:
+        view = read_view(await get_options(user_id))
+        buttons = [
+            ("Категория", "choose", "category"),
+            ("Карта", "choose", "card"),
+            ("Валюта", "choose", "currency"),
+            ("Магазин", "search", ""),
+        ]
+        for key, label in (
+            ("category", "категорию"),
+            ("card_id", "карту"),
+            ("currency", "валюту"),
+            ("merchant", "магазин"),
+        ):
+            if key in view:
+                buttons.append(("Сбросить " + label, "unfilter", key))
+        buttons += [("Сбросить все фильтры", "reset", ""), back_to("menu")]
+        await send_text(message, "Фильтры", keyboard(user_id, buttons))
+        return
     transactions, cards = await data_for(user_id)
     if choice == "category":
         buttons = [
@@ -620,24 +652,18 @@ async def filters_menu(message, user_id, choice="", page=0):
             ("Без карты", "card", "none")
         ]
     else:
-        buttons = [
-            ("Категория", "choose", "category"),
-            ("Карта", "choose", "card"),
-            ("Валюта", "choose", "currency"),
-            ("Магазин", "search", ""),
-            ("Сбросить фильтры", "reset", ""),
-        ]
+        raise ValueError("Неизвестный фильтр.")
     pages = max(1, (len(buttons) + FILTER_PAGE_SIZE - 1) // FILTER_PAGE_SIZE)
     page = min(positive_int(page, "Неверный номер страницы."), pages - 1)
     visible = buttons[page * FILTER_PAGE_SIZE : (page + 1) * FILTER_PAGE_SIZE]
     if page:
-        visible.append(("← Назад", "filterpage", f"{choice}|{page - 1}"))
+        visible.append(("← Ранее", "filterpage", f"{choice}|{page - 1}"))
     if page + 1 < pages:
         visible.append(("Далее →", "filterpage", f"{choice}|{page + 1}"))
     await send_text(
         message,
         f"Выбери фильтр · страница {page + 1}/{pages}",
-        keyboard(user_id, visible + [BACK]),
+        keyboard(user_id, visible + [back_to("filters")]),
     )
 
 
@@ -645,7 +671,11 @@ async def cashback_menu(message, user_id, state):
     cards = [c for c in await get_cards(user_id) if c.user_id == user_id]
     options = await get_options(user_id)
     if not cards:
-        await send_text(message, "Сначала добавь карту через меню карт.")
+        await send_text(
+            message,
+            "Сначала добавь карту через меню карт.",
+            keyboard(user_id, [back_to("more")], 1),
+        )
         return
     lines = ["Твои карты:"] + [f"{card.id}: {card.name}" for card in cards]
     rules = options.get("cashback_rules", [])
@@ -677,7 +707,9 @@ async def cashback_menu(message, user_id, state):
         "Отмена: /analysis_cancel",
     ]
     await state.set_state(AnalysisInput.cashback)
-    await send_text(message, "\n".join(lines))
+    await send_text(
+        message, "\n".join(lines), keyboard(user_id, [back_to("more")], 1)
+    )
 
 
 @router_stats.callback_query(AnalysisAction.filter())
@@ -707,8 +739,16 @@ async def analysis_action(
         view = read_view(options)
         if action == "menu":
             await show_stats(message, user_id)
+        elif action == "reports":
+            await send_text(
+                message,
+                "Отчёты · " + period_title(view),
+                menu(user_id, action),
+            )
+        elif action == "more":
+            await send_text(message, "Ещё в статистике", menu(user_id, action))
         elif action == "timezone":
-            await timezone_prompt(message, state)
+            await timezone_prompt(message, state, user_id)
         elif action == "unfilter":
             if value not in {"category", "card_id", "currency", "merchant"}:
                 raise ValueError("Неизвестный фильтр.")
@@ -728,7 +768,7 @@ async def analysis_action(
         elif action == "periods":
             buttons = [
                 (label, "period", key) for key, label in PERIODS.items()
-            ] + [("Свои даты", "dates", ""), BACK]
+            ] + [("Свои даты", "dates", ""), back_to("menu")]
             await send_text(
                 message, "Выбери период:", keyboard(user_id, buttons)
             )
@@ -785,6 +825,7 @@ async def analysis_action(
                 message,
                 "Введи начало и конец: 2026-10-01 2026-10-31. Обе даты"
                 " включены. Отмена: /analysis_cancel",
+                keyboard(user_id, [back_to("periods")], 1),
             )
         elif action == "search":
             await state.set_state(AnalysisInput.merchant)
@@ -792,12 +833,13 @@ async def analysis_action(
                 message,
                 "Введи название магазина или часть названия. Отмена:"
                 " /analysis_cancel",
+                keyboard(user_id, [back_to("filters")], 1),
             )
         elif action == "export":
             await send_text(
                 message,
                 "Формат выгрузки выбранных покупок:",
-                keyboard(user_id, [("CSV", "csv", ""), ("Excel", "xlsx", "")]),
+                export_menu(user_id),
             )
         elif action in {"important", "dismiss", "review"}:
             transactions, _ = await data_for(user_id, view, "subscriptions")
@@ -825,6 +867,7 @@ async def analysis_action(
                     "dismiss": "Отмечено: это не подписка.",
                     "review": "Подписка снова включена в проверку.",
                 }[action],
+                keyboard(user_id, [back_to("subscriptions")], 1),
             )
         elif action == "ack":
             transactions, _ = await data_for(user_id)
@@ -836,11 +879,14 @@ async def analysis_action(
             await send_text(
                 message,
                 "Покупка отмечена твоей. Этот сигнал больше не показывается.",
+                keyboard(user_id, [back_to("security")], 1),
             )
         elif action == "cashback":
             await cashback_menu(message, user_id, state)
         elif action == "help":
-            await send_text(message, HELP)
+            await send_text(
+                message, HELP, keyboard(user_id, [back_to("more")])
+            )
         else:
             await report(message, user_id, action, value)
     except (ValueError, KeyError) as error:
@@ -940,7 +986,11 @@ async def cashback_input(message: Message, state: FSMContext):
         await send_text(message, str(error))
         return
     await state.clear()
-    await send_text(message, "Условия кэшбэка сохранены. Анализ: /advice")
+    await send_text(
+        message,
+        "Условия кэшбэка сохранены. Анализ: /advice",
+        keyboard(user_id, [back_to("more")]),
+    )
 
 
 @router_stats.message(
@@ -971,6 +1021,13 @@ async def report_command(
         await send_text(message, str(error))
 
 
+def export_menu(user_id):
+    return keyboard(
+        user_id,
+        [("CSV", "csv", ""), ("Excel", "xlsx", ""), back_to("reports")],
+    )
+
+
 @router_stats.message(Command("export"))
 async def export_command(
     message: Message, command: CommandObject, state: FSMContext
@@ -983,10 +1040,7 @@ async def export_command(
         await send_text(
             message,
             "Выбери формат:",
-            keyboard(
-                message.from_user.id,
-                [("CSV", "csv", ""), ("Excel", "xlsx", "")],
-            ),
+            export_menu(message.from_user.id),
         )
 
 
@@ -1009,7 +1063,11 @@ async def search_command(
         await show_stats(message, message.from_user.id)
     else:
         await state.set_state(AnalysisInput.merchant)
-        await send_text(message, "Введи магазин. Отмена: /analysis_cancel")
+        await send_text(
+            message,
+            "Введи магазин. Отмена: /analysis_cancel",
+            keyboard(message.from_user.id, [back_to("filters")], 1),
+        )
 
 
 @router_stats.message(Command("cashback"))
@@ -1020,16 +1078,19 @@ async def cashback_command(message: Message, state: FSMContext):
 @router_stats.message(Command("analysis", "analysis_help"))
 async def help_command(message: Message, state: FSMContext):
     await state.clear()
-    await send_text(message, HELP)
+    await send_text(
+        message, HELP, keyboard(message.from_user.id, [back_to("more")], 1)
+    )
 
 
-async def timezone_prompt(message, state):
+async def timezone_prompt(message, state, user_id):
     await state.set_state(AnalysisInput.timezone)
     await send_text(
         message,
         "Укажи смещение от UTC, например +03:00 для Москвы или +05:30. По"
         " умолчанию UTC+00:00. При сезонном переводе часов смещение нужно"
         " изменить. Отмена: /analysis_cancel",
+        keyboard(user_id, [back_to("more")], 1),
     )
 
 
@@ -1056,7 +1117,7 @@ async def timezone_command(
     if command.args:
         await save_timezone(message, command.args, state)
     else:
-        await timezone_prompt(message, state)
+        await timezone_prompt(message, state, message.from_user.id)
 
 
 @router_stats.message(

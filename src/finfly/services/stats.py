@@ -961,6 +961,26 @@ async def set_option(user_id: int, name: str, value) -> None:
         )
 
 
+async def discard_saved_advice(user_id: int, previous) -> None:
+    """Удаляет прочитанный совет, если другой запрос ещё не заменил его."""
+    if previous is None:
+        return
+    from sqlalchemy import text
+    from finfly.db.engine import engine
+
+    async with engine.begin() as connection:
+        await connection.execute(
+            text(
+                "DELETE FROM analysis_settings WHERE user_id=:uid"
+                " AND name='last_advice' AND value=:previous"
+            ),
+            {
+                "uid": user_id,
+                "previous": json.dumps(previous, ensure_ascii=False),
+            },
+        )
+
+
 STATE_DDL = (
     "CREATE TABLE IF NOT EXISTS analysis_settings ("
     "user_id BIGINT NOT NULL, name VARCHAR(80) NOT NULL, value TEXT NOT NULL, "
