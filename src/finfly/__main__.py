@@ -13,6 +13,13 @@ from finfly.routers import register_all_handlers
 
 async def main():
     logging.basicConfig(level=logging.INFO if DEBUG else logging.WARNING)
+    for name in (
+        "finfly.services.agents.graph",
+        "finfly.services.agents.llm",
+        "finfly.services.receipts",
+        "finfly.routers.user.receipts",
+    ):
+        logging.getLogger(name).setLevel(logging.INFO)
     await init_db()
 
     bot = Bot(

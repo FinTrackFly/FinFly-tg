@@ -2,37 +2,52 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
-from finfly.core.constants import CATEGORY_NAMES, STATS_PERIODS
 from finfly.core.texts import (
-    BTN_ADD_CARD,
     BTN_ADVICE,
-    BTN_BACK,
-    BTN_CARDS,
-    BTN_DELETE_CARD,
-    BTN_HELP,
+    BTN_MORE,
     BTN_HISTORY,
-    BTN_NO_CARD,
-    BTN_SKIP,
     BTN_STATS,
-    BTN_TX_CARD,
-    BTN_TX_CATEGORY,
-    BTN_TX_COUNT,
-    BTN_TX_DELETE,
     MENU_PLACEHOLDER,
 )
-from finfly.core.utils import category_icon, format_money
-from finfly.db.models import Card, Transaction
+from finfly.core.operations import OperationType, missing_fields
+from finfly.core.utils import format_money
+from finfly.db.models import Transaction
 
 ###
 ### Callback data
 ###
 
 
-class TxAction(CallbackData, prefix="tx"):
+class TxAction(CallbackData, prefix="tx2"):
     """Действие с операцией: open, category, card, delete, count, back."""
 
     action: str
     tx_id: int
+
+
+class HistoryAction(CallbackData, prefix="hist"):
+    owner: int
+    view: str
+    page: int
+
+
+class AnalysisAction(CallbackData, prefix="an"):
+    owner: int
+    action: str
+    value: str = ""
+
+
+PERIOD_INCOME_VIEW = "income_period"
+HISTORY_FILTER_LABELS = {
+    "all": "Все",
+    "income": "Доходы",
+    "expense": "Расходы",
+}
+
+
+class ManualAction(CallbackData, prefix="man"):
+    owner: int
+    action: str
 
 
 class TxCategory(CallbackData, prefix="txcat"):
@@ -55,7 +70,7 @@ class StatsPeriod(CallbackData, prefix="stats"):
     days: int
 
 
-class CardAction(CallbackData, prefix="card"):
+class CardAction(CallbackData, prefix="card2"):
     """Действие с картами: add, delete."""
 
     action: str
@@ -72,123 +87,179 @@ SKIP_CALLBACK = "skip"
 def main_menu_kb() -> ReplyKeyboardMarkup:
     """Главное меню под полем ввода."""
     builder = ReplyKeyboardBuilder()
-    for text in (BTN_STATS, BTN_HISTORY, BTN_CARDS, BTN_ADVICE, BTN_HELP):
+    for text in (BTN_HISTORY, BTN_STATS, BTN_ADVICE, BTN_MORE):
         builder.button(text=text)
-    builder.adjust(2, 2, 1)
+    builder.adjust(2)
     return builder.as_markup(
         resize_keyboard=True,
         input_field_placeholder=MENU_PLACEHOLDER,
     )
 
 
-def transaction_kb(tx: Transaction) -> InlineKeyboardMarkup:
-    """Кнопки под карточкой операции."""
+FIELD_LABELS = {
+    "kind": "Тип",
+    "merchant": "Название",
+    "amount": "Сумма",
+    "currency": "Валюта",
+    "purchase_date": "Дата",
+    "category": "Категория",
+    "card_id": "Карта",
+}
+CLARIFY_LABELS = {
+    "kind": "Выбрать тип",
+    "merchant": "Указать название",
+    "amount": "Ввести сумму",
+    "currency": "Указать валюту",
+    "purchase_date": "Указать дату",
+    "category": "Выбрать категорию",
+}
+
+
+def with_history(action, history):
+    if history:
+        view, page = history
+        return f"{action}~{view}~{page}"
+    return action
+
+
+def tx_callback(tx_id, action, history=None):
+    return TxAction(action=with_history(action, history), tx_id=tx_id)
+
+
+def transaction_kb(tx: Transaction, history=None) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    if tx.is_transfer:
+    pending = missing_fields(tx)
+    if pending:
+        label = (
+            CLARIFY_LABELS[pending[0]]
+            if len(pending) == 1
+            else "Заполнить недостающие поля"
+        )
         builder.button(
-            text=BTN_TX_COUNT,
-            callback_data=TxAction(action="count", tx_id=tx.id),
+            text=label,
+            style="primary",
+            callback_data=tx_callback(tx.id, "complete", history),
+        )
+    for title, action in (("Изменить", "edit"), ("Подробнее", "details")):
+        builder.button(
+            text=title,
+            callback_data=tx_callback(tx.id, action, history),
+            style="primary" if action == "edit" and not pending else None,
+        )
+    if history:
+        view, page = history
+        builder.button(
+            text="← К списку",
+            callback_data=HistoryAction(
+                owner=tx.user_id, view=view, page=page
+            ),
+        )
+    builder.adjust(*(1, 2, 1) if pending else (2, 1))
+    return builder.as_markup()
+
+
+def short_amount(tx):
+    if tx.amount is None:
+        return "сумма?"
+    number, _, symbol = format_money(tx.amount, tx.currency or "?").rpartition(
+        " "
+    )
+    number = number.removesuffix(".00").replace(".", ",")
+    sign = {
+        OperationType.EXPENSE: "−",
+        OperationType.INCOME: "+",
+        OperationType.REFUND: "+",
+    }.get(tx.kind, "")
+    return f"{sign}{number} {symbol}"
+
+
+def history_kb(
+    transactions,
+    user_id,
+    view,
+    page,
+    last_page,
+    pending=0,
+    *,
+    card_names=None,
+    has_draft=False,
+):
+    builder = InlineKeyboardBuilder()
+    if view == PERIOD_INCOME_VIEW:
+        builder.button(
+            text="← К сводке",
+            callback_data=AnalysisAction(owner=user_id, action="summary"),
         )
     else:
         builder.button(
-            text=BTN_TX_CATEGORY,
-            callback_data=TxAction(action="category", tx_id=tx.id),
-        )
-        builder.button(
-            text=BTN_TX_CARD,
-            callback_data=TxAction(action="card", tx_id=tx.id),
-        )
-    builder.button(
-        text=BTN_TX_DELETE,
-        callback_data=TxAction(action="delete", tx_id=tx.id),
-    )
-    builder.adjust(1 if tx.is_transfer else 2, 1)
-    return builder.as_markup()
-
-
-def back_button(builder: InlineKeyboardBuilder, tx_id: int) -> None:
-    """Добавляет кнопку возврата к карточке операции."""
-    builder.button(
-        text=BTN_BACK,
-        callback_data=TxAction(action="back", tx_id=tx_id),
-    )
-
-
-def categories_kb(tx_id: int) -> InlineKeyboardMarkup:
-    """Выбор категории операции."""
-    builder = InlineKeyboardBuilder()
-    for index, category in enumerate(CATEGORY_NAMES):
-        builder.button(
-            text=f"{category_icon(category)} {category}",
-            callback_data=TxCategory(tx_id=tx_id, index=index),
-        )
-    back_button(builder, tx_id)
-    builder.adjust(2)
-    return builder.as_markup()
-
-
-def tx_cards_kb(tx_id: int, cards: list[Card]) -> InlineKeyboardMarkup:
-    """Выбор карты, которой оплачена операция."""
-    builder = InlineKeyboardBuilder()
-    for card in cards:
-        builder.button(
-            text=f"💳 {card.name}",
-            callback_data=TxCard(tx_id=tx_id, card_id=card.id),
-        )
-    builder.button(
-        text=BTN_NO_CARD,
-        callback_data=TxCard(tx_id=tx_id, card_id=0),
-    )
-    back_button(builder, tx_id)
-    builder.adjust(1)
-    return builder.as_markup()
-
-
-def history_kb(transactions: list[Transaction]) -> InlineKeyboardMarkup:
-    """Список последних операций, каждая открывается по нажатию."""
-    builder = InlineKeyboardBuilder()
-    for tx in transactions:
-        icon = "🔁" if tx.is_transfer else category_icon(tx.category)
-        builder.button(
-            text=(
-                f"{icon} {tx.merchant[:24]} · "
-                f"{format_money(tx.amount, tx.currency)}"
+            text="Добавить вручную",
+            style="primary",
+            callback_data=ManualAction(
+                owner=user_id, action=with_history("open", (view, page))
             ),
-            callback_data=TxAction(action="open", tx_id=tx.id),
+        )
+        if view not in HISTORY_FILTER_LABELS:
+            builder.button(
+                text="Все операции",
+                callback_data=HistoryAction(owner=user_id, view="all", page=0),
+            )
+        if has_draft:
+            builder.button(
+                text="Продолжить черновик",
+                callback_data=ManualAction(owner=user_id, action="resume"),
+            )
+        if view != "pending" and pending:
+            builder.button(
+                text=f"Нужно уточнить · {pending}",
+                callback_data=HistoryAction(
+                    owner=user_id, view="pending", page=0
+                ),
+            )
+        builder.button(
+            text="Поиск по магазину",
+            callback_data=ManualAction(owner=user_id, action="search"),
         )
     builder.adjust(1)
-    return builder.as_markup()
-
-
-def stats_period_kb(current: int) -> InlineKeyboardMarkup:
-    """Переключатель периода сводки."""
-    builder = InlineKeyboardBuilder()
-    for days, title in STATS_PERIODS.items():
-        builder.button(
-            text=f"• {title} •" if days == current else title,
-            callback_data=StatsPeriod(days=days),
+    if view in HISTORY_FILTER_LABELS:
+        filters = InlineKeyboardBuilder()
+        for kind, label in HISTORY_FILTER_LABELS.items():
+            filters.button(
+                text=f"✓ {label}" if kind == view else label,
+                callback_data=HistoryAction(owner=user_id, view=kind, page=0),
+            )
+        filters.adjust(len(HISTORY_FILTER_LABELS))
+        builder.attach(filters)
+    entries = InlineKeyboardBuilder()
+    card_names = card_names or {}
+    for tx in transactions:
+        day = (
+            tx.purchase_date.strftime("%d.%m.%Y")
+            if tx.purchase_date
+            else "Дата?"
         )
-    return builder.as_markup()
-
-
-def cards_kb(cards: list[Card]) -> InlineKeyboardMarkup:
-    """Управление картами пользователя."""
-    builder = InlineKeyboardBuilder()
-    builder.button(
-        text=BTN_ADD_CARD,
-        callback_data=CardAction(action="add"),
-    )
-    for card in cards:
-        builder.button(
-            text=BTN_DELETE_CARD.format(name=card.name),
-            callback_data=CardAction(action="delete", card_id=card.id),
+        name = " ".join(tx.merchant.split())[:24]
+        card = " ".join(card_names.get(tx.card_id, "").split())[:18]
+        refund = "↩ " if tx.kind == OperationType.REFUND else ""
+        label = f"{refund}{short_amount(tx)} · {name} · {day}"
+        entries.button(
+            text=f"{label} · {card}" if card else label,
+            callback_data=tx_callback(tx.id, "open", (view, page)),
         )
-    builder.adjust(1)
-    return builder.as_markup()
-
-
-def skip_kb() -> InlineKeyboardMarkup:
-    """Кнопка пропуска необязательного шага."""
-    builder = InlineKeyboardBuilder()
-    builder.button(text=BTN_SKIP, callback_data=SKIP_CALLBACK)
+    builder.attach(entries.adjust(1))
+    navigation = InlineKeyboardBuilder()
+    if page:
+        navigation.button(
+            text="← Новее",
+            callback_data=HistoryAction(
+                owner=user_id, view=view, page=page - 1
+            ),
+        )
+    if page < last_page:
+        navigation.button(
+            text="Раньше →",
+            callback_data=HistoryAction(
+                owner=user_id, view=view, page=page + 1
+            ),
+        )
+    builder.attach(navigation)
     return builder.as_markup()
