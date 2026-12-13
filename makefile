@@ -1,30 +1,31 @@
-.PHONY: all prep test lint format run run_prod
+.PHONY: all prep check test lint format migration-check run run_prod
 
-OK = echo -e '\033[1;32m >>> OK\033[0m'
+UV_RUN = uv run --locked
+CHECK_RUN = $(UV_RUN) --group lint --group test
+CHECK_PATHS = src tests benchmarks
 
-#
-UV_RUN = uv run
-#
-ruff = ${UV_RUN} --only-group lint ruff
-pytest = ${UV_RUN} --only-group test pytest
-app = ${UV_RUN} -m finfly
+all: check
 
-all: test lint run_prod
+prep:
+	uv sync --locked --group lint --group test
+
+check: lint test migration-check
+	git diff --check
 
 test:
-	${pytest}
+	$(CHECK_RUN) pytest -q
 
 lint:
-	${ruff} check
-	@${OK}
+	$(CHECK_RUN) ruff check $(CHECK_PATHS)
+	$(CHECK_RUN) ruff format --check $(CHECK_PATHS)
 
 format:
-	${ruff} format
-	${ruff} check --fix
-	@${OK}
+	$(CHECK_RUN) ruff format $(CHECK_PATHS)
 
-run_prod:
-	${UV_RUN} --no-dev finfly
+migration-check:
+	@private_dir=$$(mktemp -d) && \
+	trap 'rm -rf "$$private_dir"' EXIT && \
+	$(CHECK_RUN) python benchmarks/verify_migration.py --synthetic "$$private_dir/copies"
 
-run:
-	${app}
+run run_prod:
+	$(UV_RUN) -m finfly

@@ -1,0 +1,14 @@
+name: FinFly CI
+on: [push, pull_request]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+          version: "0.12.18"
+      - run: uv sync --locked --group lint --group test
+      - run: make check

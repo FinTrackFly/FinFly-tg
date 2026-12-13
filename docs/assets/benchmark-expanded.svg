@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="252" viewBox="0 0 400 252"
+     role="img" aria-labelledby="title description" xml:lang="ru">
+  <title id="title">Сохранено без уточнений и правок</title>
+  <desc id="description">Модельный сценарий. Сохранены 63 из 63 чеков и 29 из 38 банковских сообщений.</desc>
+  <defs>
+    <linearGradient id="navy" x2="0" y2="1">
+      <stop stop-color="#193754"/>
+      <stop offset="1" stop-color="#101D31"/>
+    </linearGradient>
+    <linearGradient id="gold">
+      <stop stop-color="#F0DBA8"/>
+      <stop offset="1" stop-color="#D2AB66"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="399" height="251" rx="14" fill="url(#navy)" stroke="#56708A"/>
+  <g font-family="system-ui, DejaVu Sans, sans-serif" fill="#F1F4F7">
+    <text x="22" y="37" font-size="24" font-weight="700">Сохранено без</text>
+    <text x="22" y="70" font-size="24" font-weight="700">уточнений и правок</text>
+    <text x="22" y="94" fill="#C5D4E5" font-size="13">Модельный сценарий · 101 пример</text>
+    <path d="M22 112H378" stroke="#4F657D"/>
+    <text x="22" y="146" font-size="16" font-weight="700">Чеки</text>
+    <text x="378" y="146" text-anchor="end" fill="#F2DBA6" font-size="17" font-weight="700">63/63 · 100%</text>
+    <rect x="22" y="157" width="356" height="10" rx="5" fill="#31465E"/>
+    <rect x="22" y="157" width="356" height="10" rx="5" fill="url(#gold)"/>
+    <text x="22" y="206" font-size="16" font-weight="700">Банковские сообщения</text>
+    <text x="378" y="206" text-anchor="end" fill="#F2DBA6" font-size="17" font-weight="700">29/38 · 76,3%</text>
+    <rect x="22" y="217" width="356" height="10" rx="5" fill="#31465E"/>
+    <rect x="22" y="217" width="271.684" height="10" rx="5" fill="url(#gold)"/>
+  </g>
+</svg>

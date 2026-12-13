@@ -18,6 +18,7 @@ prod = [
     "langgraph~=1.2.14",
     "langchain-gigachat~=0.5.1",
     "aiosqlite~=0.22.1",
+    "pillow>=11,<13",
     "aiohttp-socks~=0.10",
     "httpx[socks]~=0.28.1",
 ]
@@ -26,6 +27,8 @@ lint = [
 ]
 test = [
     "pytest~=9.1.1",
+    "pytest-asyncio>=1,<2",
+    "openpyxl>=3.1,<4",
 ]
 
 [build-system]
@@ -79,3 +82,6 @@ ignore = ["COM812", "DJ001", "DJ012"]
 [tool.ruff.format]
 quote-style = "double"
 docstring-code-format = true
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

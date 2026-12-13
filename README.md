@@ -1,58 +1,54 @@
-<h1 align="center">FinFly Backend</h1>
+# FinFly
 
-<div align="center">
-  
-  [![Status](https://img.shields.io/badge/status-active-success.svg)](https://img.shields.io/badge/status-active-success.svg)
-  [![License](https://img.shields.io/badge/license-MIT-blue.svg)](/LICENSE)
-  ![Stack](https://img.shields.io/badge/Made%20with-aiogram-1f425f.svg)
-  [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
-  [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
-  
-</div>
+FinFly — Telegram-бот для личного учёта расходов и доходов. Он помогает собирать покупки из чеков и банковских сообщений в одном месте, исправлять записи и смотреть итоги по каждой валюте.
 
----
+![Иллюстрация сценария FinFly. Слева бумажный чек, в центре карточка расхода с вопросом о дате, справа обновлённая финансовая сводка.](docs/assets/receipt-to-summary.webp)
+
+*Иллюстрация сценария с вымышленными данными. Отправьте фото чека → уточните дату, если бот попросит → проверьте расход в сводке за нужный период.*
+
+## Что умеет бот
+
+- Принимать фото чека, текст банковского SMS или push-уведомления и операции, введённые вручную.
+- Показывать историю и черновики, давать исправить дату, сумму, валюту, тип, категорию и другие поля операции.
+- Считать доходы, расходы за вычетом возвратов и разницу по каждой валюте.
+- Экспортировать выбранные покупки в CSV или Excel и объяснять, на каких данных основан совет по расходам.
 
 ## Быстрый старт
 
-Требования к инструментам:
-
-- [python](https://www.python.org/downloads/) (`>=3.13`)
-- [uv](https://docs.astral.sh/uv/getting-started/installation/)
-- [make](https://www.gnu.org/software/make/)
-
-### Подготовка
+Из корня проекта установите зависимости. Нужны Python **3.13.x** и `uv` **0.12.18**, как в CI.
 
 ```bash
-# Склонируйте репозиторий
-git clone https://github.com/FinTrackFly/FinFly-tg.git
-cd FinFly-tg
-
-# Виртуальное окружение
-uv sync --dev
+uv sync --locked
+test -e .env || cp template.env .env
 ```
+
+Заполните в `.env` две обязательные переменные. Для `BOT_TOKEN` возьмите отдельно выданный тестовый токен Telegram-бота. Для `GIGACHAT_CREDENTIALS` нужен ключ авторизации GigaChat. Укажите `GIGACHAT_VERIFY_SSL=true` и настройте доверенные сертификаты. Шаблон содержит фиктивные ключи. Для первого запуска выделите отдельную SQLite.
 
 ```bash
-### Конфигурация проекта
-
-# Хранение api ключа от бота в открытом доступе опасно.
-# Поэтому необходимо скрывать его в переменном окружении (файле .env)
-# Все переменные из окружения находятся в ../core/config.py
-
-### Создайте .env файл из заготовки
-cp template.env .env
-
-# После создания .env файла заполните переменную TG_API_KEY.
-# Создайте токен бота через BotFather и вставьте его.
-# Этот токен будет использоваться для ваших локальных тестов.
-
-###
-### ВАЖНО! 
-### Ваш токен будет использован ТОЛЬКО для локальных тестов
-### (так как несколько компьютеров не могут подключиться к одному токену)
-###
+stand_dir=$(mktemp -d)
+DB_URL="sqlite+aiosqlite:///$stand_dir/finfly-test.db" uv run --locked -m finfly
 ```
+
+Откройте личный чат с тестовым ботом и отправьте `/start`. Начало ответа:
+
+> 👋 Я FinFly. Пришлите фото чека или банковское сообщение.
+> Я сохраню операцию и отмечу поля, которые нужно уточнить.
+
+## Тесты и Ruff
 
 ```bash
-# Запуск
-uv run -m finfly
+make prep
+make test
+make lint
 ```
+
+`make check` дополнительно проверяет миграцию с восстановлением и запускает `git diff --check`.
+
+## Руководства
+
+- [Попробовать бота](docs/user-guide.md) — чек, ручной ввод, исправление, сводка и экспорт.
+- [Начать разработку](docs/development.md) — настройки, структура проекта и полный прогон.
+- [Восстановить базу](docs/mvp-runbook.md#восстановление-из-копии) — работа с тестовым стендом, резервной копией, миграцией и откатом.
+- [Бенчмарк на 101 синтетической операции](docs/mvp-benchmark.md) и [историю интеграции MVP](docs/mvp-prs.md).
+
+Лицензия [MIT](LICENSE).
