@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from time import perf_counter
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
@@ -16,26 +17,32 @@ from aiogram.utils.chat_action import ChatActionSender
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from finfly.core.texts import (
-    BTN_STATS,
     BTN_ADVICE,
     BTN_CARDS,
-    BTN_HISTORY,
     BTN_HELP,
+    BTN_HISTORY,
+    BTN_MORE,
+    BTN_STATS,
 )
-from finfly.db.requests import get_transactions_since
+from finfly.routers.user.screens import render
 from finfly.services.agents.recommender import (
     AdviceResult,
     GOALS,
     current_saved_advice,
+    eligible_for_advice,
     generate_advice,
 )
 from finfly.services.stats import (
     get_options,
-    positive_int,
+    load_transactions,
+    local_today,
     owned,
+    positive_int,
     set_option,
     split_text,
     stable_key,
+    transaction_category,
+    user_timezone,
 )
 
 router_advice = Router()
@@ -45,6 +52,19 @@ TOTAL_TIMEOUT = 30
 PREFERENCE_PAGE_SIZE = 12
 BACK_TO_MORE = ("Назад", "more", "")
 BACK_TO_ADVICE = ("Назад", "result", "")
+# КП-3 · Главное меню и старые клавиатуры не являются ответом на /ask
+# или вводом предпочтений. «Ещё» обслуживает роутер аналитики.
+MENU_BUTTONS = {
+    BTN_STATS,
+    BTN_ADVICE,
+    BTN_CARDS,
+    BTN_HISTORY,
+    BTN_HELP,
+    BTN_MORE,
+    "🧾 История",
+    "📊 Сводка",
+    "💡 Рекомендации",
+}
 
 
 class AdviceAction(CallbackData, prefix="adv"):
@@ -63,6 +83,7 @@ def keyboard(user_id, buttons, columns=2):
     for label, action, value in buttons:
         builder.button(
             text=label if len(label) <= 60 else label[:59] + "…",
+            style="primary" if action == "refresh" else None,
             callback_data=AdviceAction(
                 owner=user_id, action=action, value=str(value)
             ),
@@ -72,18 +93,46 @@ def keyboard(user_id, buttons, columns=2):
 
 
 def result_menu(user_id, result):
-    if not result.fingerprint:
-        return keyboard(
-            user_id, [("Обновить", "retry", ""), ("Ещё", "more", "")]
-        )
+    token = result.button_token
     return keyboard(
         user_id,
         [
-            ("Почему?", "why", result.button_token),
-            ("Обновить", "retry", ""),
-            ("Ещё", "more", result.button_token),
+            (
+                "Почему?"
+                if len(result.actions) == 1
+                else f"Почему? · {index + 1}",
+                "reason",
+                f"{token}.{index}",
+            )
+            for index in range(len(result.actions))
+        ]
+        + [
+            ("Задать вопрос", "ask", token),
+            ("Обновить", "refresh", token),
+            ("Настроить", "configure", ""),
         ],
+        3 if len(result.actions) == 3 else 2,
     )
+
+
+def advice_text(result, *, detailed=False, question=False):
+    if not result.actions:
+        return result.render()
+    period = "Расходы за 30 дней"
+    if question:
+        period = "По данным твоих операций"
+    elif result.goal == "subscriptions":
+        period = "Повторяющиеся платежи из истории"
+    elif result.goal == "cashback":
+        period = "Условия карт с начала месяца"
+    if detailed or question:
+        return period + "\n\n" + result.render(detailed=True)
+    lines = [result.title, period]
+    if result.note:
+        lines.append(result.note)
+    for index, item in enumerate(result.actions, 1):
+        lines.append(f"{index}. {item['title']}\n{item['detail']}")
+    return "\n\n".join(lines)
 
 
 def more_menu(user_id, token):
@@ -112,14 +161,36 @@ async def send_text(message, text, reply_markup=None):
         )
 
 
-async def produce_advice(message, user_id, token, *, force=False, question=""):
-    reply = None
+async def produce_advice(
+    message,
+    user_id,
+    token,
+    *,
+    force=False,
+    question="",
+    refresh=False,
+):
+    started = perf_counter()
+    outcome = "error"
+    progress = None
     try:
-        reply = await message.answer(
-            "Готовлю рекомендации…",
-            parse_mode=None,
-            reply_markup=keyboard(user_id, [("Отменить", "cancel", token)], 1),
-        )
+        options = await get_options(user_id)
+        if not options.get("advice_notice"):
+            await send_text(
+                message,
+                "Для советов FinFly может передать в GigaChat вопрос, твои"
+                " пожелания и расчётные факты о расходах.",
+            )
+            await set_option(user_id, "advice_notice", True)
+        # При обновлении оставляем прежний экран до получения результата.
+        if not refresh:
+            progress = await message.answer(
+                "Готовлю рекомендации…",
+                parse_mode=None,
+                reply_markup=keyboard(
+                    user_id, [("Отменить", "cancel", token)], 1
+                ),
+            )
         async with ChatActionSender.typing(
             bot=message.bot, chat_id=message.chat.id
         ):
@@ -127,83 +198,79 @@ async def produce_advice(message, user_id, token, *, force=False, question=""):
                 generate_advice(user_id, force=force, question=question),
                 timeout=TOTAL_TIMEOUT,
             )
+        send = message.edit_text if refresh else progress.edit_text
         if result is None:
-            await reply.edit_text(
-                "За последние 30 дней нет расходов. Добавь покупку, чтобы"
-                " получить рекомендации.",
-                parse_mode=None,
-                reply_markup=keyboard(
-                    user_id, [("Обновить", "retry", ""), ("Ещё", "more", "")]
+            await render(
+                send,
+                "За последние 30 дней нет расходов с заполненными данными. "
+                "Добавь покупку или уточни данные в «Операциях».",
+                keyboard(
+                    user_id,
+                    [
+                        ("Обновить", "retry", ""),
+                        ("Настроить", "configure", ""),
+                    ],
                 ),
             )
+            outcome = "empty"
             return
-        options = await get_options(user_id)
-        text = result.render(
-            detailed=options.get("advice_detail") == "long" or bool(question)
+        text = advice_text(
+            result,
+            detailed=options.get("advice_detail") == "long",
+            question=bool(question),
         )
-        if result.cached:
-            text = (
-                "Данные не изменились — показываю сохранённую"
-                " рекомендацию.\n\n" + text
+        if question:
+            # Ответ уже содержит основание. Он не меняет последний совет.
+            markup = keyboard(
+                user_id, [("Ещё вопрос", "ask", ""), BACK_TO_ADVICE]
             )
+        else:
+            markup = result_menu(user_id, result)
         parts = split_text(text)
-        # Для уточняющего ответа не показываем оценку/кнопки от другого отчёта.
-        markup = (
-            result_menu(user_id, result)
-            if not question
-            else keyboard(
-                user_id,
-                [
-                    ("Ещё вопрос", "ask", ""),
-                    BACK_TO_ADVICE,
-                ],
-            )
-        )
-        await reply.edit_text(
-            parts[0],
-            parse_mode=None,
-            reply_markup=markup if len(parts) == 1 else None,
-        )
-        for index, part in enumerate(parts[1:], 1):
-            await message.answer(
+        for index, part in enumerate(parts):
+            await render(
+                send if index == 0 else message.answer,
                 part,
-                parse_mode=None,
-                reply_markup=markup if index == len(parts) - 1 else None,
+                markup if index == len(parts) - 1 else None,
             )
+        outcome = "cache" if result.cached else "generated"
     except asyncio.CancelledError:
-        if reply is not None:
-            await reply.edit_text(
-                "Подготовка рекомендации отменена.",
-                parse_mode=None,
-                reply_markup=None,
+        outcome = "cancelled"
+        if progress is not None:
+            await render(
+                progress.edit_text, "Подготовка рекомендации отменена."
             )
+        elif refresh:
+            await send_text(message, "Обновление отменено.")
         raise
-    except asyncio.TimeoutError:
-        if reply is not None:
-            await reply.edit_text(
-                "Время ожидания истекло. Можно повторить запрос.",
-                parse_mode=None,
-                reply_markup=keyboard(
-                    user_id, [("Повторить", "retry", "")], 1
-                ),
-            )
-    except Exception:
-        logger.exception("Не удалось отправить рекомендацию")
-        if reply is not None:
-            await reply.edit_text(
-                "Не удалось подготовить ответ. Попробуй ещё раз.",
-                parse_mode=None,
-                reply_markup=keyboard(
-                    user_id, [("Повторить", "retry", "")], 1
-                ),
-            )
+    except Exception as error:
+        # Не журналируем вопросы, содержимое чеков или текст ответа провайдера.
+        logger.info("advice code=%s", type(error).__name__)
+        text = (
+            "Время ожидания истекло."
+            if isinstance(error, TimeoutError)
+            else "Не удалось получить советы."
+        )
+        await render(
+            progress.edit_text if progress else message.answer,
+            text + " Попробуй ещё раз.",
+            keyboard(user_id, [("Повторить", "retry", "")]),
+        )
+    finally:
+        logger.info(
+            "advice outcome=%s elapsed_ms=%.0f",
+            outcome,
+            (perf_counter() - started) * 1000,
+        )
 
 
 async def run_advice(
-    message, user_id, *, force=False, question="", state=None
+    message, user_id, *, force=False, question="", state=None, refresh=False
 ):
     active = pending_advice.get(user_id)
     if active is not None and not active[0].done():
+        if refresh:
+            return False
         await send_text(
             message,
             "Рекомендация уже готовится. Дождись ответа или отмени запрос."
@@ -213,7 +280,14 @@ async def run_advice(
         return False
     token = secrets.token_hex(4)
     task = asyncio.create_task(
-        produce_advice(message, user_id, token, force=force, question=question)
+        produce_advice(
+            message,
+            user_id,
+            token,
+            force=force,
+            question=question,
+            refresh=refresh,
+        )
     )
     # До первого await запрос уже зарегистрирован, второй не запустится.
     pending_advice[user_id] = (task, token)
@@ -222,7 +296,11 @@ async def run_advice(
             await state.clear()
         await task
     except asyncio.CancelledError:
-        pass
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if asyncio.current_task().cancelling():
+            raise
     finally:
         if pending_advice.get(user_id, (None,))[0] is task:
             pending_advice.pop(user_id, None)
@@ -230,7 +308,7 @@ async def run_advice(
 
 
 @router_advice.message(Command("advice"))
-@router_advice.message(F.text == BTN_ADVICE)
+@router_advice.message(F.text.in_({BTN_ADVICE, "💡 Рекомендации"}))
 async def cmd_advice(message: Message, state: FSMContext):
     await state.clear()
     await run_advice(message, message.from_user.id)
@@ -245,9 +323,20 @@ async def cancel_advice(message: Message):
         await send_text(message, "Сейчас нет запроса, который нужно отменить.")
 
 
+async def preference_categories(user_id, options):
+    # Один и тот же список при показе и обработке кнопки. Старую защиту
+    # можно снять, даже если последнюю операцию этой категории удалили.
+    today = local_today(user_timezone(options.get("timezone", "+00:00")))
+    rows = owned(await load_transactions(user_id), user_id)
+    return {
+        transaction_category(row)
+        for row in rows
+        if eligible_for_advice(row, today)
+    } | set(options.get("protected_categories", []))
+
+
 async def show_preferences(message, user_id, page=0):
     options = await get_options(user_id)
-    transactions = owned(await get_transactions_since(user_id), user_id)
     protected = set(options.get("protected_categories", []))
     text = "Пожелания: " + (options.get("preferences") or "не заданы")
     text += "\nНе предлагать экономить на: " + (
@@ -257,7 +346,7 @@ async def show_preferences(message, user_id, page=0):
         "\nНажми категорию, чтобы включить или убрать защиту. Важные подписки"
         " отмечаются в /subscriptions."
     )
-    categories = sorted({tx.category for tx in transactions} | protected)
+    categories = sorted(await preference_categories(user_id, options))
     pages = max(
         1, (len(categories) + PREFERENCE_PAGE_SIZE - 1) // PREFERENCE_PAGE_SIZE
     )
@@ -297,7 +386,14 @@ async def advice_action(
             "Эта кнопка принадлежит другому пользователю.", show_alert=True
         )
         return
-    await callback.answer()
+    action = callback_data.action
+    if action == "refresh":
+        active = pending_advice.get(callback.from_user.id)
+        await callback.answer(
+            "Уже обновляю…" if active and not active[0].done() else "Обновляю…"
+        )
+    else:
+        await callback.answer()
     if not isinstance(callback.message, Message):
         return
     user_id, action, value = (
@@ -314,16 +410,26 @@ async def advice_action(
             await send_text(message, "Этот запрос уже завершён.")
         return
     await state.clear()
+    if action == "refresh":
+        await run_advice(message, user_id, force=True, refresh=True)
+        return
     if action in {"retry", "result"}:
         await run_advice(message, user_id, force=action == "retry")
         return
-    if action == "more":
-        if not value:
-            options = await get_options(user_id)
-            saved = AdviceResult.from_saved(options.get("last_advice"))
-            value = saved.button_token if saved else ""
+    if action in {"configure", "more"}:
+        # Старые adv:…:more остаются доступны. Никаких ссылок на
+        # неактуальные оценки и объяснения в новых настройках.
+        options = await get_options(user_id)
+        saved = AdviceResult.from_saved(options.get("last_advice"))
+        current = (
+            await current_saved_advice(user_id, saved.button_token)
+            if saved
+            else None
+        )
         await send_text(
-            message, "Ещё о рекомендациях", more_menu(user_id, value)
+            message,
+            "Настройки советов",
+            more_menu(user_id, current.button_token if current else ""),
         )
     elif action == "goals":
         await send_text(
@@ -339,9 +445,11 @@ async def advice_action(
     elif action == "goal":
         if value not in GOALS:
             return
-        await set_option(user_id, "goal", value)
-        await set_option(user_id, "last_advice", None)
-        await run_advice(message, user_id, force=True)
+        options = await get_options(user_id)
+        if value != options.get("goal", "general"):
+            await set_option(user_id, "goal", value)
+            await set_option(user_id, "last_advice", None)
+        await run_advice(message, user_id)
     elif action in {"preferences", "prefpage"}:
         try:
             await show_preferences(
@@ -351,11 +459,9 @@ async def advice_action(
             await send_text(message, str(error))
     elif action == "protect":
         options = await get_options(user_id)
-        transactions = owned(await get_transactions_since(user_id), user_id)
         categories = {
             stable_key(category): category
-            for category in {tx.category for tx in transactions}
-            | set(options.get("protected_categories", []))
+            for category in await preference_categories(user_id, options)
         }
         if value not in categories:
             await send_text(
@@ -390,13 +496,21 @@ async def advice_action(
         await state.set_state(AdviceInput.question)
         await send_text(
             message,
-            "Задай вопрос о своих расходах. Например: «Что изменилось в"
-            " расходах на продукты?» Отмена: /analysis_cancel",
-            keyboard(user_id, [BACK_TO_MORE], 1),
+            "Задай вопрос о расходах за последние 30 дней. Например, «Что"
+            " изменилось в расходах на продукты?»",
+            keyboard(user_id, [("Отмена", "result", "")], 1),
         )
-    elif action in {"short", "long", "why", "up", "down"}:
-        result = await current_saved_advice(user_id, value)
-        if result is None:
+    elif action in {"reason", "short", "long", "why", "up", "down"}:
+        # КП-3 · Обе версии «Почему?» сверяются с актуальными операциями.
+        # Старый снимок из advice:<id> не подтверждает текущие суммы.
+        token, _, index = (
+            value.partition(".") if action == "reason" else (value, "", "")
+        )
+        result = await current_saved_advice(user_id, token)
+        if result is None or (
+            action == "reason"
+            and index not in {str(i) for i in range(len(result.actions))}
+        ):
             await send_text(
                 message,
                 "Этот совет устарел. Открой /advice или обнови рекомендации.",
@@ -407,13 +521,18 @@ async def advice_action(
             await set_option(user_id, "advice_detail", action)
             await send_text(
                 message,
-                result.render(detailed=action == "long"),
+                advice_text(result, detailed=action == "long"),
                 result_menu(user_id, result),
             )
-        elif action == "why":
+        elif action in {"why", "reason"}:
+            if action == "reason":
+                item = result.actions[int(index)]
+                text = item["title"] + "\n" + item["evidence"]
+            else:
+                text = result.explanation()
             await send_text(
                 message,
-                result.explanation(),
+                text,
                 keyboard(user_id, [BACK_TO_ADVICE], 1),
             )
         elif action in {"up", "down"}:
@@ -453,9 +572,12 @@ async def preference_command(
     AdviceInput.preference,
     F.text,
     ~F.text.startswith("/"),
-    ~F.text.in_({BTN_STATS, BTN_ADVICE, BTN_CARDS, BTN_HISTORY, BTN_HELP}),
+    ~F.text.in_(MENU_BUTTONS),
 )
 async def preference_input(message: Message, state: FSMContext):
+    if not message.text.strip():
+        await send_text(message, "Напиши пожелания или нажми «Назад».")
+        return
     if len(message.text.strip()) > 1000:
         await send_text(message, "Сократи пожелания до 1000 символов.")
         return
@@ -493,9 +615,12 @@ async def ask_command(
     AdviceInput.question,
     F.text,
     ~F.text.startswith("/"),
-    ~F.text.in_({BTN_STATS, BTN_ADVICE, BTN_CARDS, BTN_HISTORY, BTN_HELP}),
+    ~F.text.in_(MENU_BUTTONS),
 )
 async def question_input(message: Message, state: FSMContext):
+    if not message.text.strip():
+        await send_text(message, "Введи вопрос или отмени ввод.")
+        return
     if len(message.text) > 1000:
         await send_text(message, "Сократи вопрос до 1000 символов.")
         return

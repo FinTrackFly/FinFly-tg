@@ -159,7 +159,8 @@ async def test_edited_receipt_moves_to_new_month_in_reports(
     receipt = await add_transaction(
         user_id=1,
         merchant="УДО",
-        amount=400,
+        amount_minor=40000,
+        kind="expense",
         currency="RUB",
         category="Продукты",
         purchase_date=date(2026, 11, 9),
@@ -272,7 +273,7 @@ def test_all_menu_buttons_fit_telegram_callback_limit():
 
 @pytest.mark.asyncio
 async def test_real_dispatcher_routes_analysis_before_receipt_parser(
-    database, monkeypatch
+    database, monkeypatch, detached_routers
 ):
     from aiogram import Bot, Dispatcher
     from aiogram.client.session.base import BaseSession
@@ -329,7 +330,8 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
                     id=1,
                     user_id=1,
                     merchant="Свой магазин",
-                    amount=100,
+                    amount_minor=10000,
+                    kind="expense",
                     currency="RUB",
                     category="Продукты",
                     card_id=None,
@@ -339,7 +341,8 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
                     id=2,
                     user_id=2,
                     merchant="Чужой магазин",
-                    amount=999,
+                    amount_minor=99900,
+                    kind="expense",
                     currency="RUB",
                     category="Продукты",
                     card_id=None,
@@ -395,7 +398,7 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     context = dispatcher.fsm.get_context(bot=bot, chat_id=1, user_id=1)
     update_id = 100
 
-    async def tap(action, value="", owner=1, actor=1, data=None):
+    async def tap(action="", value="", owner=1, actor=1, data=None):
         nonlocal update_id
         update_id += 1
         callback = CallbackQuery(
@@ -521,7 +524,12 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     await tap("dates")
     await submit(ar.BTN_ADVICE)
     assert await context.get_state() is None
-    assert list(visible_buttons()) == ["Почему?", "Обновить", "Ещё"]
+    assert list(visible_buttons()) == [
+        "Почему?",
+        "Задать вопрос",
+        "Обновить",
+        "Настроить",
+    ]
     old_why = visible_buttons()["Почему?"]
     assert "Продукты" in session.sent[-1].text
     assert "100.00 ₽" not in session.sent[-1].text
@@ -529,7 +537,7 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     assert "100.00 ₽" in session.sent[-1].text
     await press("Назад")
     assert not ar.generate_advice.await_args.kwargs["force"]
-    await press("Ещё")
+    await press("Настроить")
     await press("Выбрать цель")
     await press("Назад")
     await press("Мои предпочтения")
@@ -539,7 +547,7 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     await press("Назад")
     await press("Подробнее")
     assert "100.00 ₽" in session.sent[-1].text
-    await press("Ещё")
+    await press("Настроить")
     await press("Полезно 👍")
     assert (await s.get_options(1))["feedback:last"]["rating"] == "up"
     await press("Назад")
@@ -550,7 +558,7 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     assert (
         ar.generate_advice.await_args.kwargs["question"] == "Что изменилось?"
     )
-    await update_transaction(1, 1, is_transfer=True)
+    await update_transaction(1, 1, kind="own_transfer")
     await tap("unused", data=old_why)
     assert "устарел" in session.sent[-1].text
     assert "100.00 ₽" not in session.sent[-1].text
@@ -560,6 +568,106 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     await tap("dates")
     await submit(ar.BTN_CARDS)
     assert await context.get_state() is None
+    from finfly.core.keyboards import ManualAction
+    from finfly.db.requests import get_last_transactions
+    from finfly.services.agents import parser
+
+    llm = AsyncMock(side_effect=AssertionError("Manual input must be local"))
+    monkeypatch.setattr(parser, "ask", llm)
+    await submit(sr.BTN_HISTORY)
+    manual_action = session.sent[-1].reply_markup.inline_keyboard[0][0]
+    assert manual_action.text == "Добавить вручную"
+    await tap(data=manual_action.callback_data)
+    await submit("Неверная строка")
+    assert isinstance(session.sent[-1], EditMessageText)
+    assert "Проверь формат" in session.sent[-1].text
+    await submit("Кофе 350 ₽ сегодня")
+    preview = session.sent[-1]
+    assert "−350 ₽" in preview.text and "Прочее" in preview.text
+    assert preview.reply_markup.inline_keyboard[0][0].style == "success"
+    save = preview.reply_markup.inline_keyboard[0][0].callback_data
+    before = len(await get_last_transactions(1, 30))
+    await tap(data=save)
+    await tap(data=save)
+    assert len(await get_last_transactions(1, 30)) == before + 1
+    await tap(data=manual_action.callback_data)
+    await submit("Обед 500 ₽ сегодня")
+    save_second = (
+        session.sent[-1].reply_markup.inline_keyboard[0][0].callback_data
+    )
+    assert save != save_second
+    await tap(data=save_second)
+    assert len(await get_last_transactions(1, 30)) == before + 2
+    await tap(data=manual_action.callback_data)
+    await submit("Черновик 71 ₽ сегодня")
+    save_cancelled = (
+        session.sent[-1].reply_markup.inline_keyboard[0][0].callback_data
+    )
+    await tap(data=ManualAction(owner=1, action="cancel").pack())
+    await tap(data=save_cancelled)
+    assert len(await get_last_transactions(1, 30)) == before + 2
+    llm.assert_not_awaited()
+    from aiogram.types import PhotoSize
+
+    from finfly.db.requests import add_transaction
+    from finfly.routers.user import receipts as receipt_router
+
+    async def accept_photo(user_id, **kwargs):
+        assert kwargs["image"] == b"test photo"
+        return await add_transaction(
+            user_id=user_id,
+            merchant="Фоточек",
+            amount="100",
+            kind="expense",
+            currency="RUB",
+            category="Продукты",
+            **kwargs["source"].fields(),
+        )
+
+    monkeypatch.setattr(
+        receipt_router, "download_image", AsyncMock(return_value=b"test photo")
+    )
+    monkeypatch.setattr(
+        receipt_router.receipts, "process_receipt", accept_photo
+    )
+    before = len(session.sent)
+    photo = Message(
+        message_id=900,
+        date=datetime(2026, 11, 1),
+        chat=Chat(id=1, type="private"),
+        from_user=User(id=1, is_bot=False, first_name="Test"),
+        photo=[
+            PhotoSize(
+                file_id="file",
+                file_unique_id="photo-unique",
+                width=10,
+                height=10,
+            )
+        ],
+    )
+    await dispatcher.feed_update(bot, Update(update_id=900, message=photo))
+    processing, notice, card = session.sent[before:]
+    assert "GigaChat" in notice.text
+    assert (
+        isinstance(processing, SendMessage) and "Распознаю" in processing.text
+    )
+    assert isinstance(card, EditMessageText) and "Фоточек" in card.text
+    assert card.message_id == before + 1
+    assert card.reply_markup.inline_keyboard[0][0].text == "Указать дату"
+    from aiogram.types import InaccessibleMessage
+
+    expired = CallbackQuery(
+        id="expired",
+        chat_instance="test",
+        from_user=photo.from_user,
+        data=ManualAction(owner=1, action="open").pack(),
+        message=InaccessibleMessage(chat=photo.chat, message_id=900),
+    )
+    await dispatcher.feed_update(
+        bot, Update(update_id=901, callback_query=expired)
+    )
+    assert isinstance(session.sent[-1], AnswerCallbackQuery)
+    assert session.sent[-1].show_alert
     await dispatcher.storage.close()
     await bot.session.close()
 
@@ -688,3 +796,254 @@ async def test_advice_old_cache_button_is_safe(database):
         cb, ar.AdviceAction(owner=1, action="why", value="a" * 16), AsyncMock()
     )
     assert "Открой /advice" in msg.answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_goal_selection_preserves_cache_only_when_unchanged(
+    database, monkeypatch
+):
+    msg = message()
+    callback = SimpleNamespace(
+        from_user=SimpleNamespace(id=1), message=msg, answer=AsyncMock()
+    )
+    run = AsyncMock()
+    monkeypatch.setattr(ar, "run_advice", run)
+    await s.set_option(1, "last_advice", {"marker": "cached"})
+
+    await ar.advice_action(
+        callback,
+        ar.AdviceAction(owner=1, action="goal", value="general"),
+        AsyncMock(),
+    )
+    assert (await s.get_options(1))["last_advice"] == {"marker": "cached"}
+    run.assert_awaited_once_with(msg, 1)
+
+    await ar.advice_action(
+        callback,
+        ar.AdviceAction(owner=1, action="goal", value="save"),
+        AsyncMock(),
+    )
+    options = await s.get_options(1)
+    assert options["goal"] == "save"
+    assert options["last_advice"] is None
+    assert run.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_chart_explains_fully_refunded_category(database):
+    for kind in ("expense", "refund"):
+        await add_transaction(
+            user_id=1,
+            merchant="Кофейня",
+            amount=45,
+            currency="RUB",
+            category="Продукты",
+            purchase_date=date(2026, 10, 30),
+            kind=kind,
+        )
+    msg = message()
+    await sr.report(msg, 1, "categories")
+    assert "Нет ненулевых расходов" in msg.answer.await_args.args[0]
+    msg.answer_document.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_kp3_metrics_read_real_history_and_unfinished_rows(database):
+    fields = dict(
+        user_id=1,
+        merchant="УДО",
+        amount_minor=40000,
+        currency="RUB",
+        kind="expense",
+        category="Продукты",
+        processing_time=0.25,
+    )
+    first = await add_transaction(**fields, purchase_date=date(2026, 10, 29))
+    await add_transaction(**fields, purchase_date=None)
+    await add_transaction(**(fields | {"user_id": 2}))
+    await add_transaction(
+        **(fields | {"processing_time": 0}),
+        manual=True,
+        purchase_date=date(2026, 10, 31),
+    )
+    await update_transaction(1, first.id, merchant="Пятёрочка")
+    edited = await update_transaction(
+        1, first.id, purchase_date=date(2026, 10, 28)
+    )
+    assert set(edited.edited_fields) == {"merchant", "purchase_date"}
+    await s.set_option(1, "stats_view", {"period": "today", "currency": "USD"})
+    msg = message()
+    await sr.report(msg, 1, "metrics")
+    report = msg.answer.await_args.args[0]
+    assert "Операций: 3" in report
+    assert "Автоматическая обработка: 2" in report
+    assert "Требуют уточнения: 1 из 2" in report
+    assert "Без ручной правки: 0 из 1" in report
+    assert "С ручной правкой: 1" in report
+    assert "Источник не указан: 1" in report or "Введено вручную: 1" in report
+
+
+@pytest.mark.asyncio
+async def test_kp3_nullable_category_can_be_protected_and_unprotected(
+    database,
+):
+    from finfly.db.requests import delete_transaction
+
+    fields = dict(
+        user_id=1,
+        merchant="Лавка",
+        amount_minor=5000,
+        kind="refund",
+        category=None,
+        currency="RUB",
+        purchase_date=date(2026, 10, 30),
+    )
+    refund = await add_transaction(**fields)
+    await add_transaction(**(fields | {"user_id": 2, "category": "Продукты"}))
+    await add_transaction(**(fields | {"kind": "income"}))
+    msg = message()
+    await ar.show_preferences(msg, 1)
+    buttons = {
+        b.text: b.callback_data
+        for row in msg.answer.await_args.kwargs["reply_markup"].inline_keyboard
+        for b in row
+    }
+    assert "Продукты" not in buttons and "Доход" not in buttons
+    action = ar.AdviceAction.unpack(buttons["Без категории"])
+    cb = SimpleNamespace(
+        from_user=SimpleNamespace(id=1), message=msg, answer=AsyncMock()
+    )
+    await ar.advice_action(cb, action, AsyncMock())
+    assert (await s.get_options(1))["protected_categories"] == [
+        "Без категории"
+    ]
+    await delete_transaction(1, refund.id)
+    await ar.advice_action(cb, action, AsyncMock())
+    assert (await s.get_options(1))["protected_categories"] == []
+    await ar.advice_action(cb, action, AsyncMock())
+    assert "больше не найдена" in msg.answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind", ["why", "reason", "short", "long", "up", "down"]
+)
+async def test_kp3_actions_do_not_use_obsolete_advice(
+    database, monkeypatch, kind
+):
+    from finfly.services.agents import recommender as r
+
+    monkeypatch.setattr(r, "allow_action", lambda *a, **kw: False)
+    tx = await add_transaction(
+        user_id=1,
+        merchant="Кофе",
+        kind="expense",
+        amount_minor=12345,
+        category="Продукты",
+        currency="RUB",
+        purchase_date=date(2026, 10, 15),
+    )
+    old = await r.generate_advice(1)
+    await update_transaction(1, tx.id, amount_minor=13500)
+    value = old.button_token + (".0" if kind == "reason" else "")
+    msg = message()
+    cb = SimpleNamespace(
+        from_user=SimpleNamespace(id=1), message=msg, answer=AsyncMock()
+    )
+    await ar.advice_action(
+        cb, ar.AdviceAction(owner=1, action=kind, value=value), AsyncMock()
+    )
+    answer = msg.answer.await_args.args[0]
+    assert "устарел" in answer and "123.45" not in answer
+    settings = await s.get_options(1)
+    assert (
+        not {"feedback:last", "advice_detail", "last_advice"} & settings.keys()
+    )
+
+
+@pytest.mark.asyncio
+async def test_kp3_cancel_reaches_model_and_releases_user(
+    database, monkeypatch
+):
+    from contextlib import asynccontextmanager
+    from finfly.services.agents import llm, recommender
+
+    @asynccontextmanager
+    async def typing(**kwargs):
+        yield
+
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def slow_model(*args):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    await add_transaction(
+        user_id=1,
+        merchant="Лавка",
+        amount_minor=15500,
+        kind="expense",
+        currency="RUB",
+        category="Продукты",
+        purchase_date=date(2026, 10, 31),
+    )
+    monkeypatch.setattr(ar.ChatActionSender, "typing", typing)
+    monkeypatch.setattr(llm, "ask", slow_model)
+    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: True)
+    msg = message()
+    task = asyncio.create_task(ar.run_advice(msg, 1))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        cancel = msg.answer.await_args.kwargs["reply_markup"].inline_keyboard[
+            0
+        ][0]
+        cb = SimpleNamespace(
+            from_user=SimpleNamespace(id=1), message=msg, answer=AsyncMock()
+        )
+        await ar.advice_action(
+            cb, ar.AdviceAction.unpack(cancel.callback_data), AsyncMock()
+        )
+        await asyncio.wait_for(task, 2)
+        assert cancelled.is_set()
+        assert (
+            "отменена" in msg.answer.return_value.edit_text.await_args.args[0]
+        )
+        assert "last_advice" not in await s.get_options(1)
+        assert 1 not in ar.pending_advice
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_kp3_langgraph_uncertain_rows_and_protected_categories(database):
+    common = dict(
+        user_id=1,
+        merchant="Лавка",
+        amount_minor=40000,
+        currency="RUB",
+        kind="expense",
+        purchase_date=date(2026, 10, 31),
+        category="Продукты",
+    )
+    await add_transaction(**common)
+    for change in (
+        {"amount_minor": None},
+        {"currency": None},
+        {"kind": None},
+        {"merchant": "Без названия"},
+        {"purchase_date": date(2026, 11, 2)},
+        {"user_id": 2},
+        {"purchase_date": None, "amount_minor": None},
+    ):
+        await add_transaction(**(common | {"category": "Авто и АЗС"} | change))
+    assert tuple(await sr.incomplete_counts(1)) == (1, 3)
+    options = {"protected_categories": ["Образование"]}
+    assert await ar.preference_categories(1, options) == {
+        "Продукты",
+        "Образование",
+    }

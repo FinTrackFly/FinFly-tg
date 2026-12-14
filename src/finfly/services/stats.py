@@ -1,7 +1,9 @@
 """Доходы, расходы, метрики обработки чеков и настройки аналитики.
 
-Даты покупки имеют приоритет над датой загрузки. Денежные суммы разных
-валют никогда не складываются. Сигналы не являются доказательством обмана.
+Для ИИ-агентов команды FinFly. Передавайте в аналитику исходные операции.
+В КП-3 модуль принимает старые и новые поля, сам переводит минорные единицы
+в основные и считает итоги отдельно по каждой валюте. По метке «КП-3»
+можно найти договорённости с парсером, БД, интерфейсом и рекомендациями.
 """
 
 from __future__ import annotations
@@ -22,38 +24,47 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from html import escape
 from statistics import median
 
+from finfly.core.constants import CURRENCY_SYMBOLS as SYMBOLS
+from finfly.core.operations import (
+    CENT,
+    MAX_MINOR,
+    OperationType,
+    input_date,
+    normalize_currency,
+    to_minor,
+)
+from finfly.core.texts import NO_MERCHANT
 from finfly.core.utils import normalize_merchant, utc_now
 
 logger = logging.getLogger(__name__)
 ZERO = Decimal("0")
-CENT = Decimal("0.01")
+# КП-3 · Парсер. Для зарплаты, стипендии и входящего перевода подходит
+# income. Для перевода другому человеку передавайте transfer_out, если
+# его нужно исключить из среднего чека. По одному expense отличить его
+# от покупки нельзя. Название и категория могут совпадать у обоих типов.
 OPERATION_KINDS = {
-    "expense": "purchase",
+    OperationType.EXPENSE: "purchase",
+    OperationType.INCOME: "income",
+    OperationType.REFUND: "refund",
+    OperationType.OWN_TRANSFER: "own_transfer",
+    # Обозначения из старых выгрузок, до перехода на SQLite v2.
     "purchase": "purchase",
-    "income": "income",
     "transfer_in": "transfer_in",
     "transfer_out": "transfer_out",
-    "refund": "refund",
-    "own_transfer": "own_transfer",
     "self_transfer": "own_transfer",
 }
-PARSER_FIELD_NAMES = {
-    "merchant": "merchant",
-    "amount": "total",
-    "currency": "currency",
-    "purchase_date": "date",
-    "operation_type": "operation_type",
-    "category": "category",
+INCOME_KINDS = {"income", "transfer_in"}
+# КП-3 · Этап 2. Журнал и разметка используют одни и те же шесть полей.
+# Первым идёт имя из новой БД. Явный NULL не заменяем старым значением.
+METRIC_FIELDS = {
+    "merchant": ("merchant",),
+    "amount": ("amount_minor", "amount", "total"),
+    "currency": ("currency",),
+    "purchase_date": ("purchase_date", "date"),
+    "kind": ("kind", "operation_type"),
+    "category": ("category",),
 }
-EDITABLE_FIELDS = set(PARSER_FIELD_NAMES) | set(PARSER_FIELD_NAMES.values())
-SYMBOLS = {
-    "RUB": "₽",
-    "USD": "$",
-    "EUR": "€",
-    "GBP": "£",
-    "CNY": "¥",
-    "KZT": "₸",
-}
+EDITABLE_FIELDS = {key for names in METRIC_FIELDS.values() for key in names}
 PERIODS = {
     "today": "Сегодня",
     "yesterday": "Вчера",
@@ -146,35 +157,131 @@ def read_view(options):
     return view
 
 
-def transaction_date(tx, tz=UTC) -> date:
-    if tx.purchase_date is not None:
-        return tx.purchase_date
-    created = tx.created_at
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=UTC)
-    return created.astimezone(tz).date()
+def transaction_date(tx, tz=UTC) -> date | None:
+    # КП-3 · save_parsed записывает checked_date из LangGraph. После
+    # правки верна purchase_date из БД. Дата загрузки чек не датирует.
+    day = getattr(tx, "purchase_date", None)
+    if isinstance(day, datetime):
+        return day.date()
+    return day if isinstance(day, date) else None
 
 
-def operation_kind(tx):
+def _kind_name(value) -> str:
+    # Одинаково читаем строку из SQLite и OperationType из обработчика.
+    value = getattr(value, "value", value)
+    if not isinstance(value, str):
+        return "unknown"
+    return OPERATION_KINDS.get(value.strip().lower(), "unknown")
+
+
+def operation_kind(tx) -> str:
+    # КП-3 · БД. Явный kind=None означает, что тип ещё уточняют.
+    # Старые флаги применимы только к записям без новых полей.
+    if hasattr(tx, "kind"):
+        return _kind_name(tx.kind)
     kind = getattr(tx, "operation_type", None)
     if kind:
-        return OPERATION_KINDS.get(kind, "unknown")
+        return _kind_name(kind)
+    if hasattr(tx, "amount_minor"):
+        return "unknown"
     if getattr(tx, "is_transfer", False):
         return "own_transfer"
-    if getattr(tx, "is_refund", False) or money(tx.amount) < ZERO:
+    if (
+        getattr(tx, "is_refund", False)
+        or money(getattr(tx, "amount", None)) < ZERO
+    ):
         return "refund"
     return "purchase"
 
 
-def signed_amount(tx):
-    """Вклад операции в расходы за вычетом возвратов."""
-    kind = operation_kind(tx)
-    amount = abs(money(tx.amount))
-    if kind == "refund":
-        return -amount
-    if kind in {"purchase", "transfer_out"}:
-        return amount
-    return ZERO
+def _from_minor(value) -> Decimal | None:
+    # Все шесть валют FinFly имеют две цифры после запятой.
+    if type(value) is not int or not 1 <= value <= MAX_MINOR:
+        return None
+    return Decimal(value) * CENT
+
+
+def transaction_amount(tx) -> Decimal:
+    """Модуль суммы в основных единицах. Ноль означает отсутствие суммы."""
+    # КП-3 · БД и OCR. amount_minor хранит положительное целое, включая
+    # возвраты. При явном NULL не берём старое amount из того же объекта.
+    if hasattr(tx, "amount_minor"):
+        return _from_minor(tx.amount_minor) or ZERO
+    # Округление старого float совпадает с миграцией каждой записи в БД.
+    value = money(getattr(tx, "amount", None))
+    try:
+        return value.copy_abs().quantize(CENT, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return ZERO
+
+
+def transaction_currency(tx) -> str | None:
+    code = getattr(tx, "currency", None)
+    if not isinstance(code, str):
+        return None
+    if hasattr(tx, "amount_minor"):
+        try:
+            return normalize_currency(code)
+        except ValueError:
+            return None
+    # Старая БД могла хранить другие валюты уже в основных единицах.
+    code = code.strip().upper()
+    if not (len(code) == 3 and code.isascii() and code.isalpha()):
+        return None
+    return code
+
+
+def transaction_category(tx) -> str:
+    # КП-3 · Фильтры и экспорт. У возврата category может остаться NULL.
+    # В filters_menu и show_preferences берите transaction_category(tx)
+    # до сортировки и вызова stable_key. Исходная запись остаётся без правок.
+    return getattr(tx, "category", None) or "Без категории"
+
+
+def _merchant(tx) -> str:
+    return getattr(tx, "merchant", None) or NO_MERCHANT
+
+
+@dataclass(frozen=True, slots=True)
+class _Operation:
+    day: date
+    currency: str
+    amount: Decimal
+    kind: str
+
+    @property
+    def expense(self) -> Decimal:
+        if self.kind == "refund":
+            return -self.amount
+        if self.kind in {"purchase", "transfer_out"}:
+            return self.amount
+        return ZERO
+
+
+def _operation(tx) -> _Operation | None:
+    """Единая проверка данных для SQL-выборок и прямых вызовов отчётов."""
+    if getattr(tx, "is_draft", False):
+        return None
+    day = transaction_date(tx)
+    currency = transaction_currency(tx)
+    amount = transaction_amount(tx)
+    if day is None or currency is None or not amount:
+        return None
+    return _Operation(day, currency, amount, operation_kind(tx))
+
+
+def _ready_operations(transactions):
+    """Вернуть исходные объекты и проверенные значения для расчётов."""
+    for tx in transactions:
+        op = _operation(tx)
+        if op is not None and op.kind != "unknown":
+            yield tx, op
+
+
+def signed_amount(tx) -> Decimal:
+    """Вклад в расходы. Доходы и свои переводы сюда не входят."""
+    operation = _operation(tx)
+    return operation.expense if operation else ZERO
 
 
 def is_refund(tx):
@@ -190,7 +297,8 @@ def is_expense(tx) -> bool:
 
 
 def is_purchase(tx) -> bool:
-    return operation_kind(tx) == "purchase" and money(tx.amount) != ZERO
+    operation = _operation(tx)
+    return operation is not None and operation.kind == "purchase"
 
 
 def owned(transactions, user_id: int) -> list:
@@ -233,34 +341,39 @@ def build_summary(transactions) -> Summary:
     """Сводка по валютам. totals — расходы с учётом возвратов."""
     result = Summary()
     for tx in transactions:
-        kind = operation_kind(tx)
-        if kind == "own_transfer":
+        op = _operation(tx)
+        if op is None:
+            continue
+        if op.kind == "own_transfer":
             result.transfers += 1
             continue
-        if kind == "unknown":
+        if op.kind == "unknown":
             result.unknown += 1
             continue
-        amount = abs(money(tx.amount))
-        if not amount:
+        code = op.currency
+        if op.kind in INCOME_KINDS:
+            result.income[code] += op.amount
             continue
-        if kind in {"income", "transfer_in"}:
-            result.income[tx.currency] += amount
-            continue
-        if kind == "refund":
+        category = transaction_category(tx)
+        merchant = _merchant(tx)
+        # КП-3 · Отчёты. Возврат уменьшает расходы в день получения денег.
+        # Чистые расходы могут быть отрицательными. В gross и счётчике
+        # для среднего чека остаются только покупки до вычета возвратов.
+        if op.kind == "refund":
             result.refunds += 1
-            result.refunded[tx.currency] += amount
-            amount = -amount
-        elif kind == "purchase":
+            result.refunded[code] += op.amount
+        elif op.kind == "purchase":
             result.count += 1
-            result.gross[tx.currency] += amount
-            result.currency_counts[tx.currency] += 1
-            result.category_counts[tx.category] += 1
-            result.merchant_counts[tx.merchant] += 1
-        result.totals[tx.currency] += amount
-        result.by_category[tx.category][tx.currency] += amount
-        result.by_card[tx.card_id][tx.currency] += amount
-        if kind != "transfer_out":
-            result.by_merchant[tx.merchant][tx.currency] += amount
+            result.gross[code] += op.amount
+            result.currency_counts[code] += 1
+            result.category_counts[category] += 1
+            result.merchant_counts[merchant] += 1
+        amount = op.expense
+        result.totals[code] += amount
+        result.by_category[category][code] += amount
+        result.by_card[getattr(tx, "card_id", None)][code] += amount
+        if op.kind != "transfer_out":
+            result.by_merchant[merchant][code] += amount
     return result
 
 
@@ -348,106 +461,280 @@ def summary_for_prompt(
     return format_summary(summary, cards, period)
 
 
-def _same_field(name, actual, expected):
-    if actual is None:
-        return False
+def _metric_value(fields, name):
+    """Одно сопоставимое значение поля или None, если оно не задано."""
+    for key in METRIC_FIELDS[name]:
+        if key in fields:
+            value = fields[key]
+            break
+    else:
+        return None
+
+    if key == "amount_minor":
+        return _from_minor(value)
     if name == "amount":
+        # Как в graph.verified_amount, включая пробелы, запятые и округление.
         try:
-            amount = Decimal(str(actual).replace(",", "."))
-            target = Decimal(str(expected).replace(",", "."))
-        except InvalidOperation:
-            return False
-        return amount.is_finite() and target.is_finite() and amount == target
-    if name == "operation_type":
-        return OPERATION_KINDS.get(actual, actual) == OPERATION_KINDS.get(
-            expected, expected
-        )
-    return " ".join(str(actual).casefold().split()) == " ".join(
-        str(expected).casefold().split()
-    )
+            return _from_minor(to_minor(value))
+        except ValueError:
+            return None
+    if name == "kind":
+        kind = _kind_name(value)
+        return kind if kind != "unknown" else None
+    if name == "purchase_date":
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        if not isinstance(value, str):
+            return None
+        try:
+            return input_date(value.strip())
+        except ValueError:
+            return None
+    if not isinstance(value, str):
+        return None
+    if name == "currency":
+        code = value.strip().upper()
+        return code if code in SYMBOLS else None
+    text = " ".join(value.casefold().split())
+    if name == "merchant" and text == NO_MERCHANT.casefold():
+        return None
+    return text or None
+
+
+def _recognition_fields(original):
+    """Принять плоскую разметку или результат validate до ручных правок."""
+    if "receipt" not in original:
+        return original
+    receipt = original["receipt"]
+    if hasattr(receipt, "model_dump"):
+        receipt = receipt.model_dump()
+    if not isinstance(receipt, dict) or not receipt.get("is_receipt"):
+        return {}
+    # КП-3 · LangGraph может оставить отклонённую сумму и дату в receipt.
+    # В метрику идут только поля, которые save_parsed мог бы сохранить.
+    result = {
+        "merchant": receipt.get("merchant"),
+        "kind": receipt.get("kind"),
+        "total": receipt.get("total"),
+        "currency": receipt.get("currency"),
+        "purchase_date": original.get("checked_date"),
+        "category": original.get("category"),
+    }
+    for error in original.get("errors") or ():
+        if error in ("kind", "total", "currency", "date"):
+            result["purchase_date" if error == "date" else error] = None
+    return result
 
 
 def _checked_fields(tx):
+    # КП-3 · Разметка. Снимок сохраняется ДО исправлений. Текущие поля
+    # операции и отсутствие правок не могут служить эталоном.
     original = getattr(tx, "extracted_fields", None)
     expected = getattr(tx, "expected_fields", None)
     if not isinstance(original, dict) or not isinstance(expected, dict):
         return
-    expected_kind = OPERATION_KINDS.get(expected.get("operation_type"))
-    for name, parser_name in PARSER_FIELD_NAMES.items():
-        target = expected.get(name, expected.get(parser_name))
-        if target is None:
-            continue
+    original = _recognition_fields(original)
+    expected_kind = _metric_value(expected, "kind")
+    for name in METRIC_FIELDS:
         if name == "category" and expected_kind not in {
             "purchase",
             "transfer_out",
         }:
             continue
-        actual = original.get(name, original.get(parser_name))
-        yield name, _same_field(name, actual, target)
+        target = _metric_value(expected, name)
+        if target is not None:
+            # Пропуск в результате распознавания считается ошибкой.
+            yield name, _metric_value(original, name) == target
+
+
+def _has_correction(tx) -> bool | None:
+    # КП-3 · БД. Для старых записей без журнала сохраняйте NULL.
+    # [] означает, что журнал вёлся и исправлений не было. Выбор карты
+    # не меняет распознанные поля. Несколько правок дают один признак.
+    edits = getattr(tx, "edited_fields", None)
+    if not isinstance(edits, (list, tuple, set, frozenset)):
+        return None
+    if not all(isinstance(key, str) and key.strip() for key in edits):
+        return None
+    return any(key.strip() in EDITABLE_FIELDS for key in edits)
+
+
+def needs_clarification(tx, *, allow_unmatched_refund=False) -> bool:
+    # В сводке возврат без категории уже влияет на баланс, но в метриках
+    # такая карточка ещё требует уточнения. Финансовые фильтры не меняем.
+    op = _operation(tx)
+    if op is None or op.kind == "unknown":
+        return True
+    status = getattr(tx, "status", None)
+    if getattr(tx, "needs_clarification", False) or status in (
+        "draft",
+        "pending",
+        "clarify",
+        "needs_clarification",
+    ):
+        return True
+    if allow_unmatched_refund and op.kind == "refund":
+        return False
+    merchant = getattr(tx, "merchant", None)
+    if not isinstance(merchant, str) or merchant.strip() in ("", NO_MERCHANT):
+        return True
+    category = getattr(tx, "category", None)
+    return not isinstance(category, str) or not category.strip()
 
 
 def _ratio(correct, total, unit):
     if not total:
         return "нет данных"
     if total % 10 == 1 and total % 100 != 11:
-        unit = "чека" if unit == "чеков" else "поля"
+        unit = {"чеков": "чека", "полей": "поля", "операций": "операции"}[unit]
     return f"{correct} из {total} {unit} ({correct / total:.0%})"
 
 
+@dataclass
+class _Accuracy:
+    operations: int = 0
+    checked: Counter = field(default_factory=Counter)
+    correct: Counter = field(default_factory=Counter)
+
+    def add(self, tx):
+        results = dict(_checked_fields(tx))
+        if results:
+            self.operations += 1
+            self.checked.update(results.keys())
+            self.correct.update(name for name, ok in results.items() if ok)
+
+    def lines(self):
+        # Тип входит в общую точность полей и имеет свой знаменатель.
+        # Категория расхода оценивается отдельно, как на первом этапе.
+        label = "Верно извлечённые поля по разметке: "
+        if not self.operations:
+            return [label + "нет данных"]
+        fields = _ratio(
+            self.correct.total() - self.correct["category"],
+            self.checked.total() - self.checked["category"],
+            "полей",
+        )
+        lines = [
+            f"Проверено операций по разметке: {self.operations}",
+            label + fields,
+        ]
+        if self.checked["kind"]:
+            lines.append(
+                "Верный тип операции по разметке: "
+                + _ratio(
+                    self.correct["kind"], self.checked["kind"], "операций"
+                )
+            )
+        if self.checked["category"]:
+            lines.append(
+                "Верная категория расхода по разметке: "
+                + _ratio(
+                    self.correct["category"], self.checked["category"], "чеков"
+                )
+            )
+        return lines
+
+
 def format_metrics(transactions) -> str:
-    count = transfers = tracked = unchanged = 0
+    """Обработка операций владельца за всё время, включая черновики."""
+    count = manual = unknown_source = transfers = pending = 0
+    tracked = unchanged = pending_tracked = missing_history = 0
     legacy = legacy_unchanged = 0
     times = []
-    checked = Counter()
-    correct = Counter()
+    accuracy = _Accuracy()
     for tx in transactions:
         count += 1
         transfers += operation_kind(tx) == "own_transfer"
+        # КП-3 · Учитываем явный источник, в том числе ручной ввод
+        # после неудачного OCR. Отсутствие замера не доказывает ручной ввод.
+        if (
+            getattr(tx, "manual", False)
+            or getattr(tx, "is_manual", False)
+            or getattr(tx, "source", None) == "manual"
+        ):
+            manual += 1
+            continue
+
         duration = money(getattr(tx, "processing_time", None))
+        # В схеме v2 add_transaction принимает manual, но в SQLite
+        # этот признак пока не записан. Не повышаем качество за счёт
+        # строк без признака источника и без замера распознавания.
+        if (
+            hasattr(tx, "amount_minor")
+            and getattr(tx, "manual", None) is None
+            and getattr(tx, "is_manual", None) is None
+            and not getattr(tx, "source", None)
+            and duration <= ZERO
+            and getattr(tx, "extracted_fields", None) is None
+        ):
+            unknown_source += 1
+            continue
+
+        # Сверяем и размеченные черновики, иначе пропущенные моделью
+        # поля выпадут из знаменателя и завысят точность.
+        accuracy.add(tx)
+        edited = _has_correction(tx)
+        if edited is None:
+            missing_history += 1
+        if needs_clarification(tx):
+            pending += 1
+            pending_tracked += edited is not None
+            continue
+
         if duration > ZERO:
             times.append(duration)
-
-        edits = getattr(tx, "edited_fields", None)
-        category_edited = getattr(tx, "category_edited", None)
-        if isinstance(edits, (list, tuple, set, frozenset)):
+        if edited is not None:
             tracked += 1
-            unchanged += not (
-                EDITABLE_FIELDS.intersection(edits) or category_edited
-            )
-        elif category_edited is not None and is_expense(tx):
-            legacy += 1
-            legacy_unchanged += not category_edited
-
-        for name, matches in _checked_fields(tx):
-            checked[name] += 1
-            correct[name] += matches
+            unchanged += not edited
+        else:
+            category_edited = getattr(tx, "category_edited", None)
+            if isinstance(category_edited, bool) and is_expense(tx):
+                legacy += 1
+                legacy_unchanged += not category_edited
 
     timing = (
         f"{median(times):.2f} с (замеров: {len(times)})"
         if times
         else "нет замеров"
     )
-    fields = _ratio(
-        correct.total() - correct["category"],
-        checked.total() - checked["category"],
-        "полей",
-    )
-    categories = _ratio(correct["category"], checked["category"], "чеков")
+    automatic = count - manual - unknown_source
     lines = [
         f"Операций: {count}",
+        (
+            f"Подтверждён ручной ввод: {manual}"
+            if unknown_source
+            else f"Введено вручную: {manual}"
+        ),
+        *([f"Источник не указан: {unknown_source}"] if unknown_source else []),
         f"Переводов между своими счетами: {transfers}",
+        "",
+        f"Автоматическая обработка: {automatic}",
+        f"Завершено: {automatic - pending}",
+        "Требуют уточнения: " + _ratio(pending, automatic, "операций"),
+    ]
+    if pending_tracked:
+        lines.append(
+            "Без уточнений и правок среди всех с журналом: "
+            + _ratio(unchanged, tracked + pending_tracked, "операций")
+        )
+    if missing_history:
+        lines.append(f"Чеков без полной истории правок: {missing_history}")
+    lines += [
+        "",
+        "Завершённые автоматические операции",
         f"Медианное время обработки: {timing}",
         f"Без ручной правки: {_ratio(unchanged, tracked, 'чеков')}",
-        f"Верно извлечённые поля по разметке: {fields}",
-        f"Верная категория расхода по разметке: {categories}",
     ]
-    if tracked < count:
-        lines.append(f"Чеков без полной истории правок: {count - tracked}")
+    if tracked:
+        lines.append(f"С ручной правкой: {tracked - unchanged}")
     if legacy:
         lines.append(
             "Категория без правки (старые расходные чеки): "
             + _ratio(legacy_unchanged, legacy, "чеков")
         )
+    lines += ["", *accuracy.lines()]
     return "\n".join(lines)
 
 
@@ -507,22 +794,43 @@ def select_transactions(
             raise ValueError("Для сравнения выбери ограниченный период.")
         start, end = start - (end - start), start
     selected = []
-    tz = user_timezone(view.get("timezone", "+00:00"))
-    for tx in owned(transactions, user_id):
-        day = transaction_date(tx, tz)
-        if day >= end or (start is not None and day < start):
+    query = normalize_merchant(view.get("merchant") or "")
+    currency = (view.get("currency") or "").strip().upper()
+    for tx, op in _ready_operations(owned(transactions, user_id)):
+        if op.day >= end or (start is not None and op.day < start):
             continue
-        if view.get("category") and tx.category != view["category"]:
+        if currency and op.currency != currency:
             continue
-        if view.get("currency") and tx.currency != view["currency"]:
+        if (
+            "card_id" in view
+            and getattr(tx, "card_id", None) != view["card_id"]
+        ):
             continue
-        if "card_id" in view and tx.card_id != view["card_id"]:
-            continue
-        query = normalize_merchant(view.get("merchant", ""))
-        if query and query not in normalize_merchant(tx.merchant):
-            continue
+        # КП-3 · История доходов. Период, карта и валюта общие для списка
+        # и сводки. Магазин и категория расходов не скрывают поступления.
+        if op.kind not in INCOME_KINDS:
+            if (
+                view.get("category")
+                and transaction_category(tx) != view["category"]
+            ):
+                continue
+            if query and query not in normalize_merchant(_merchant(tx)):
+                continue
         selected.append(tx)
     return selected
+
+
+def select_income(
+    transactions, view: dict, today=None, *, user_id: int
+) -> list:
+    """Вернуть доходы. Сортировку и страницы задаёт show_period_income."""
+    return [
+        tx
+        for tx in select_transactions(
+            transactions, view, today, user_id=user_id
+        )
+        if operation_kind(tx) in INCOME_KINDS
+    ]
 
 
 def comparison_rows(current, previous) -> list[dict]:
@@ -576,13 +884,13 @@ def format_comparison(current, previous) -> str:
 
 def time_series(transactions, weekly=False, tz=UTC) -> dict:
     groups = defaultdict(lambda: defaultdict(Decimal))
-    for tx in transactions:
-        amount = signed_amount(tx)
-        if amount:
-            day = transaction_date(tx, tz)
-            if weekly:
-                day -= timedelta(days=day.weekday())
-            groups[tx.currency][day] += amount
+    for _, op in _ready_operations(transactions):
+        if not op.expense:
+            continue
+        day = op.day
+        if weekly:
+            day -= timedelta(days=day.weekday())
+        groups[op.currency][day] += op.expense
     return {
         currency: dict(sorted(values.items()))
         for currency, values in sorted(groups.items())
@@ -600,7 +908,8 @@ def forecast_month(transactions, today: date, tz=UTC) -> dict:
         [
             tx
             for tx in transactions
-            if start <= transaction_date(tx, tz) <= today
+            if (day := transaction_date(tx, tz)) is not None
+            and start <= day <= today
         ]
     ).totals
     days = Decimal(calendar.monthrange(today.year, today.month)[1])
@@ -635,7 +944,9 @@ def detect_subscriptions(
     for tx in transactions:
         if is_purchase(tx) and transaction_date(tx, tz) <= today:
             groups[
-                subscription_key(tx.merchant, tx.currency, tx.card_id)
+                subscription_key(
+                    tx.merchant, transaction_currency(tx), tx.card_id
+                )
             ].append(tx)
     result = []
     for key, values in groups.items():
@@ -705,8 +1016,8 @@ def detect_subscriptions(
             {
                 "key": key,
                 "merchant": last.merchant,
-                "currency": last.currency,
-                "category": last.category,
+                "currency": transaction_currency(last),
+                "category": transaction_category(last),
                 "card_id": last.card_id,
                 "amount": str(amount),
                 "cadence": cadence,
@@ -714,9 +1025,8 @@ def detect_subscriptions(
                 "last": dates[-1].isoformat(),
                 "next": next_date.isoformat(),
                 "trial": trial,
-                "date_estimated": any(
-                    tx.purchase_date is None for tx in matches
-                ),
+                # Сохраняем ключ для старого роутера подписок.
+                "date_estimated": False,
             }
         )
     return sorted(result, key=lambda sub: (sub["currency"], sub["merchant"]))
@@ -743,7 +1053,7 @@ class _RollingWindow:
         while i < len(self.tree):
             self.tree[i] += delta
             i += i & -i
-        self.categories[tx.category] += delta
+        self.categories[transaction_category(tx)] += delta
         self.games += int(gaming_purchase(tx)) * delta
 
     def kth(self, rank):
@@ -776,13 +1086,16 @@ def detect_anomalies(
     )
     values = defaultdict(list)
     for tx in history:
-        values[(tx.currency, tx.card_id)].append(signed_amount(tx))
+        values[(transaction_currency(tx), tx.card_id)].append(
+            signed_amount(tx)
+        )
     windows = {key: _RollingWindow(amounts) for key, amounts in values.items()}
     acknowledged = set(acknowledged)
     result = []
     for tx in history:
         day = transaction_date(tx, tz)
-        window = windows[(tx.currency, tx.card_id)]
+        currency = transaction_currency(tx)
+        window = windows[(currency, tx.card_id)]
         while window.queue and (day - window.queue[0][0]).days > 180:
             _, old = window.queue.popleft()
             window.update(old, -1)
@@ -802,7 +1115,10 @@ def detect_anomalies(
                     "Первый замеченный игровой платёж в доступной истории этой"
                     " карты."
                 )
-            if len(window.queue) >= 20 and not window.categories[tx.category]:
+            if (
+                len(window.queue) >= 20
+                and not window.categories[transaction_category(tx)]
+            ):
                 reasons.append(
                     "Категория покупки раньше не встречалась в доступной"
                     " истории этой карты."
@@ -812,7 +1128,7 @@ def detect_anomalies(
                 {
                     "id": tx.id,
                     "merchant": tx.merchant,
-                    "currency": tx.currency,
+                    "currency": currency,
                     "amount": str(signed_amount(tx)),
                     "date": day.isoformat(),
                     "reasons": reasons,
@@ -823,21 +1139,26 @@ def detect_anomalies(
     return list(reversed(result))
 
 
-async def get_options(user_id: int) -> dict:
+async def get_options(user_id: int, *, snapshot: str | None = None) -> dict:
+    """Вернуть все настройки либо словарь с одним запрошенным ключом."""
     from sqlalchemy import text
     from finfly.db.engine import engine
 
+    # КП-3 · Формы и OCR. snapshot — точное имя настройки, например
+    # MANUAL_DRAFT или recognition_notice. Ответ всегда словарь.
+    # Без snapshot история по-прежнему видит наличие черновика.
+    query = "SELECT name, value FROM analysis_settings WHERE user_id=:uid"
+    params = {"uid": user_id}
+    if snapshot is not None:
+        query += " AND name=:name"
+        params["name"] = snapshot
+    else:
+        # Старые версии сохраняли каждый экран советов отдельной записью.
+        # Не загружаем их вместе с фильтрами, черновиком и настройками.
+        query += " AND name NOT LIKE 'advice:%'"
     async with engine.begin() as connection:
         await connection.execute(text(STATE_DDL))
-        rows = (
-            await connection.execute(
-                text(
-                    "SELECT name, value FROM analysis_settings WHERE"
-                    " user_id=:uid"
-                ),
-                {"uid": user_id},
-            )
-        ).all()
+        rows = (await connection.execute(text(query), params)).all()
     result = {}
     for name, value in rows:
         try:
@@ -961,6 +1282,26 @@ async def set_option(user_id: int, name: str, value) -> None:
         )
 
 
+async def clear_option(user_id: int, name: str) -> None:
+    """Удалить один ключ пользователя. Повторная отмена безопасна."""
+    from sqlalchemy import text
+    from finfly.db.engine import engine
+
+    # КП-3 · Ручной ввод. При сохранении и отмене в routers/user/receipts.py
+    # отдельно очищайте MANUAL_DRAFT и OPERATION_FORM_PENDING. Иначе первое
+    # сообщение после отмены может попасть в обработчик истёкшей формы.
+    # Для паузы можно очистить только флаг и оставить черновик.
+    async with engine.begin() as connection:
+        await connection.execute(text(STATE_DDL))
+        await connection.execute(
+            text(
+                "DELETE FROM analysis_settings WHERE user_id=:uid"
+                " AND name=:name"
+            ),
+            {"uid": user_id, "name": name},
+        )
+
+
 async def discard_saved_advice(user_id: int, previous) -> None:
     """Удаляет прочитанный совет, если другой запрос ещё не заменил его."""
     if previous is None:
@@ -995,11 +1336,15 @@ def cashback_estimate(transactions, cards, rules: list[dict], tz=UTC) -> dict:
     всех категорий правила '*'. planned — жадный сценарий по порядку покупок,
     не глобальный оптимум. Неизвестные правила возврата кэшбэка не угадываются.
     """
-    if any(is_refund(tx) for tx in transactions):
-        raise ValueError(
-            "В периоде есть возвраты: для кэшбэка нужны правила банка об их"
-            " учёте."
-        )
+    purchases = []
+    for tx, op in _ready_operations(transactions):
+        if op.kind == "refund":
+            raise ValueError(
+                "В периоде есть возвраты: для кэшбэка нужны правила банка"
+                " об их учёте."
+            )
+        if op.kind == "purchase":
+            purchases.append((tx, op))
     keys = [
         (r.get("card_id"), r.get("currency"), r.get("category")) for r in rules
     ]
@@ -1014,38 +1359,36 @@ def cashback_estimate(transactions, cards, rules: list[dict], tz=UTC) -> dict:
     actual, planned = defaultdict(Decimal), defaultdict(Decimal)
     allocation = Counter()
 
-    def reward(tx, card_id, used):
+    def reward(op, category, card_id, used):
         applicable = [
             (i, r)
             for i, r in enumerate(rules)
             if r["card_id"] == card_id
-            and r["currency"] == tx.currency
-            and r["category"] in ("*", tx.category)
+            and r["currency"] == op.currency
+            and r["category"] in ("*", category)
         ]
         exact = [
-            pair for pair in applicable if pair[1]["category"] == tx.category
+            pair for pair in applicable if pair[1]["category"] == category
         ]
         applicable = exact or applicable
         if not applicable:
             return ZERO, None
         i, rule = applicable[0]
-        key = (i, transaction_date(tx, tz).strftime("%Y-%m"))
-        value = signed_amount(tx) * money(rule["rate"]) / 100
+        key = (i, op.day.strftime("%Y-%m"))
+        value = op.amount * money(rule["rate"]) / 100
         if rule.get("cap") is not None:
             value = min(value, max(ZERO, money(rule["cap"]) - used[key]))
         return value.quantize(CENT, rounding=ROUND_HALF_UP), key
 
-    for tx in sorted(
-        transactions, key=lambda tx: (transaction_date(tx, tz), tx.id)
-    ):
-        if not is_purchase(tx):
-            continue
-        value, key = reward(tx, tx.card_id, actual_used)
+    purchases.sort(key=lambda pair: (pair[1].day, pair[0].id))
+    for tx, op in purchases:
+        category = transaction_category(tx)
+        value, key = reward(op, category, tx.card_id, actual_used)
         if key is not None:
             actual_used[key] += value
-        actual[tx.currency] += value
+        actual[op.currency] += value
         candidates = [
-            (reward(tx, card_id, planned_used), card_id)
+            (reward(op, category, card_id, planned_used), card_id)
             for card_id in card_names
         ]
         if candidates:
@@ -1054,11 +1397,9 @@ def cashback_estimate(transactions, cards, rules: list[dict], tz=UTC) -> dict:
             )
             if key is not None:
                 planned_used[key] += best
-            planned[tx.currency] += best
+            planned[op.currency] += best
             if best > ZERO:
-                allocation[
-                    (tx.category, tx.currency, card_names[card_id])
-                ] += 1
+                allocation[(category, op.currency, card_names[card_id])] += 1
     return {
         "actual": dict(actual),
         "planned": dict(planned),
@@ -1125,7 +1466,7 @@ def export_rows(transactions, cards, tz=UTC) -> list[list]:
     rows = [
         [
             "ID",
-            "Дата покупки/добавления",
+            "Дата операции",
             "Магазин",
             "Категория",
             "Сумма",
@@ -1133,25 +1474,24 @@ def export_rows(transactions, cards, tz=UTC) -> list[list]:
             "Карта",
         ]
     ]
-    for tx in sorted(
-        transactions, key=lambda tx: (transaction_date(tx, tz), tx.id)
-    ):
-        if is_financial(tx):
-            rows.append(
-                [
-                    str(tx.id),
-                    transaction_date(tx, tz).isoformat(),
-                    tx.merchant,
-                    tx.category,
-                    str(
-                        signed_amount(tx).quantize(
-                            CENT, rounding=ROUND_HALF_UP
-                        )
-                    ),
-                    tx.currency,
-                    names.get(tx.card_id, "Без карты"),
-                ]
-            )
+    # КП-3 · CSV/XLSX. Отбираем строки до сортировки, чтобы даты черновиков
+    # не сравнивались с date. Положительные строки — расходы, минус — возврат.
+    expenses = [
+        (tx, op) for tx, op in _ready_operations(transactions) if op.expense
+    ]
+    expenses.sort(key=lambda pair: (pair[1].day, pair[0].id))
+    for tx, op in expenses:
+        rows.append(
+            [
+                str(tx.id),
+                op.day.isoformat(),
+                _merchant(tx),
+                transaction_category(tx),
+                f"{op.expense:.2f}",
+                op.currency,
+                names.get(getattr(tx, "card_id", None), "Без карты"),
+            ]
+        )
     return rows
 
 
@@ -1322,45 +1662,28 @@ def chart_svg(
     return "".join(parts).encode()
 
 
-async def load_transactions(user_id, *, start=None, end=None, tz=UTC):
-    """SQL отбирает владельца и даты; время добавления хранится в UTC."""
-    from sqlalchemy import and_, or_, select
+async def load_transactions(
+    user_id, *, start=None, end=None, tz=UTC, include_incomplete=False
+):
+    """По умолчанию отбираем готовые операции владельца за [start, end)."""
+    from sqlalchemy import select
     from finfly.db.engine import session_maker
     from finfly.db.models import Transaction
 
+    # КП-3 · Только /metrics запрашивает все записи без ограничений дат.
+    # Сводка и советы по-прежнему получают готовые операции владельца.
     query = select(Transaction).where(Transaction.user_id == user_id)
+    if not include_incomplete:
+        query = query.where(Transaction.purchase_date.is_not(None))
     if start is not None:
-        utc_start = (
-            datetime.combine(start, datetime.min.time(), tz)
-            .astimezone(UTC)
-            .replace(tzinfo=None)
-        )
-        query = query.where(
-            or_(
-                Transaction.purchase_date >= start,
-                and_(
-                    Transaction.purchase_date.is_(None),
-                    Transaction.created_at >= utc_start,
-                ),
-            )
-        )
+        query = query.where(Transaction.purchase_date >= start)
     if end is not None:
-        utc_end = (
-            datetime.combine(end, datetime.min.time(), tz)
-            .astimezone(UTC)
-            .replace(tzinfo=None)
-        )
-        query = query.where(
-            or_(
-                Transaction.purchase_date < end,
-                and_(
-                    Transaction.purchase_date.is_(None),
-                    Transaction.created_at < utc_end,
-                ),
-            )
-        )
+        query = query.where(Transaction.purchase_date < end)
     async with session_maker() as session:
-        return list(await session.scalars(query))
+        rows = await session.scalars(query)
+        if include_incomplete:
+            return list(rows)
+        return [tx for tx, _ in _ready_operations(rows)]
 
 
 def positive_int(value, message="Нужно целое неотрицательное число."):
@@ -1374,6 +1697,13 @@ def positive_int(value, message="Нужно целое неотрицатель�
 
 
 _throttle = {}
+
+
+def clear_throttle(user_id: int) -> None:
+    """КП-3 · После /delete_data очищаем лимиты только владельца."""
+    for key in list(_throttle):
+        if key[1] == user_id:
+            del _throttle[key]
 
 
 def allow_action(namespace, user_id, *, interval, clock=None):
@@ -1397,3 +1727,4 @@ def col_letter(index):
         index, remainder = divmod(index - 1, 26)
         result = chr(65 + remainder) + result
     return result
+
