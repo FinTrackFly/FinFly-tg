@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from time import perf_counter
 
 from gigachat.exceptions import RateLimitError
 from langchain_core.runnables import Runnable
@@ -41,12 +42,31 @@ llm_semaphore = asyncio.Semaphore(GIGACHAT_MAX_CONCURRENCY)
 PARALLEL = GIGACHAT_MAX_CONCURRENCY > 1
 
 
+async def model_call(action, call, *args):
+    queued = perf_counter()
+    async with llm_semaphore:
+        started = perf_counter()
+        outcome = "ok"
+        try:
+            return await call(*args)
+        except BaseException as error:
+            outcome = type(error).__name__
+            raise
+        finally:
+            logger.info(
+                "model action=%s outcome=%s wait_ms=%.0f request_ms=%.0f",
+                action,
+                outcome,
+                (started - queued) * 1000,
+                (perf_counter() - started) * 1000,
+            )
+
+
 async def ask(runnable: Runnable, messages: list):
     """Запрос к GigaChat с учётом лимита потоков и повтором при 429."""
     for attempt in range(RATE_LIMIT_RETRIES + 1):
         try:
-            async with llm_semaphore:
-                return await runnable.ainvoke(messages)
+            return await model_call("invoke", runnable.ainvoke, messages)
         except RateLimitError:
             if attempt == RATE_LIMIT_RETRIES:
                 raise
@@ -58,6 +78,7 @@ async def ask(runnable: Runnable, messages: list):
 
 async def upload_image(image: bytes) -> str:
     """Загружает изображение в GigaChat и возвращает id файла."""
-    async with llm_semaphore:
-        uploaded = await llm.aupload_file(("receipt.jpg", image))
+    is_png = image.startswith(b"\x89PNG\r\n\x1a\n")
+    filename = "receipt.png" if is_png else "receipt.jpg"
+    uploaded = await model_call("upload", llm.aupload_file, (filename, image))
     return uploaded.id_
