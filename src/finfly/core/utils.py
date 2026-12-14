@@ -77,5 +77,3 @@ def parse_date(value: str) -> date | None:
 def utc_now() -> datetime:
     """Текущее время UTC без таймзоны (как хранит БД)."""
     return datetime.now(UTC).replace(tzinfo=None)
-
-# Module implemented by Dmitry Voronov

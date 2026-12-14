@@ -1,72 +1,65 @@
+from datetime import date
 from typing import Literal, TypedDict
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from finfly.core.constants import CATEGORY_NAMES
 
 
 class ReceiptItem(BaseModel):
-    """Позиция чека."""
+    """Позиция чека. Цена — полная стоимость строки."""
 
-    name: str = Field(description="Название товара или услуги")
-    quantity: float = Field(default=1, description="Количество")
-    price: float = Field(description="Итоговая стоимость позиции")
+    name: str
+    quantity: float = 1
+    price: str = Field(
+        description="Стоимость строки десятичной строкой",
+        coerce_numbers_to_str=True,
+    )
 
 
 class ParsedReceipt(BaseModel):
-    """Структурированные данные чека или банковской операции."""
+    """Чек или уведомление банка. Неизвестные поля оставляются пустыми."""
 
     is_receipt: bool = Field(
-        description=(
-            "true, если текст — чек, выписка или уведомление банка "
-            "об операции; false для любого другого текста"
-        ),
+        description="Истина для чека, SMS, push или строки банковской выписки"
     )
-    is_own_transfer: bool = Field(
-        description=(
-            "true, если это перевод между собственными счетами или "
-            "картами пользователя, пополнение своего счёта/вклада, "
-            "погашение своей кредитки — такие операции не являются "
-            "расходом"
-        ),
+    kind: str = Field(
+        description="expense, income, own_transfer, refund или пусто",
     )
-    merchant: str = Field(
-        description="Название магазина, заведения или получателя",
-    )
-    total: float = Field(description="Итоговая сумма к оплате (TOTAL)")
-    currency: str = Field(
-        description="Код валюты ISO 4217, например RUB, USD, EUR",
-    )
-    date: str = Field(
-        default="",
-        description="Дата покупки в формате YYYY-MM-DD, пусто если нет",
-    )
-    card_last4: str = Field(
-        default="",
-        description="Последние 4 цифры карты оплаты, пусто если нет",
-    )
-    items: list[ReceiptItem] = Field(
-        default_factory=list,
-        description="Позиции чека без налогов, скидок и итогов",
-    )
+    merchant: str = Field(description="Магазин или контрагент")
+    total: str = Field(description="Итог десятичной строкой, без валюты")
+    currency: str = Field(description="Код валюты ISO 4217 или пусто")
+    date: str = Field(description="Дата YYYY-MM-DD или пусто")
+    card_last4: str = ""
+    category: str = ""
+    items: list[ReceiptItem] = Field(default_factory=list)
+    items_complete: bool = False
+    discounts_accounted: bool = False
+    comparable_item_total: bool = False
+
+    @field_validator("kind", "total", "currency", "category", mode="before")
+    @classmethod
+    def optional_text(cls, value):
+        return "" if value is None else str(value)
 
 
 class CategoryChoice(BaseModel):
-    """Категория расхода."""
+    """Выбирает категорию расхода из списка FinFly."""
 
-    category: Literal[CATEGORY_NAMES] = Field(
-        description="Наиболее подходящая категория расхода",
-    )
+    category: Literal[CATEGORY_NAMES]
 
 
 class ReceiptState(TypedDict, total=False):
-    """Состояние графа обработки чека."""
-
     user_id: int
+    trace_id: str
+    deadline: float
     image: bytes | None
     raw_text: str
+    focused_text: str
+    checked_date: date | None
     receipt: ParsedReceipt | None
-    category: str
+    category: str | None
     description: str
-
-# Module implemented by Dmitry Voronov
+    errors: list[str]
+    action: str
+    retries: int

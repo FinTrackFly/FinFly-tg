@@ -6,6 +6,17 @@ class CardForm(StatesGroup):
 
     name = State()
     last4 = State()
-    cashback = State()
+    rule = State()
+    delete = State()
 
-# Module implemented by Dmitry Voronov
+
+class OperationForm(StatesGroup):
+    value = State()
+    manual_line = State()
+    preview = State()
+    choice = State()
+    history_search = State()
+
+
+OPERATION_FORM_PENDING = "operation_form_pending"
+MANUAL_DRAFT = "manual_draft"
