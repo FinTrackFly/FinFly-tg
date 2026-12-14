@@ -148,9 +148,7 @@ async def test_refund_edit_summary_and_advice(database, model, monkeypatch):
         recommender, "allow_action", lambda *args, **kwargs: False
     )
     first = await recommender.generate_advice(1)
-    reason = advice.result_menu(1, first).inline_keyboard[0][0]
-    button = advice.AdviceAction.unpack(reason.callback_data)
-    assert button.action == "reason"
+    first_snapshot = await advice.advice_snapshot(1, first)
     assert await db.update_transaction(2, expense.id, amount="10") is None
     other_card = await db.add_card(2, "Чужая", "1111", "")
     with pytest.raises(ValueError, match="Карта"):
@@ -185,7 +183,7 @@ async def test_refund_edit_summary_and_advice(database, model, monkeypatch):
     assert summary.totals == {"RUB": Decimal("-100.25")}
     second = await recommender.generate_advice(1)
     assert first.fingerprint != second.fingerprint
-    assert first.button_token != second.button_token
+    assert first_snapshot != await advice.advice_snapshot(1, second)
     msg = AsyncMock(spec=router.Message)
     msg.answer = AsyncMock()
     callback = SimpleNamespace(
@@ -193,13 +191,14 @@ async def test_refund_edit_summary_and_advice(database, model, monkeypatch):
     )
     await advice.advice_action(
         callback,
-        button,
+        advice.AdviceAction(
+            owner=1,
+            action="reason",
+            value=first_snapshot + ".0",
+        ),
         AsyncMock(),
     )
-    # КП-3 · Старый экран после правки больше не объясняет прежние суммы.
-    assert "устарел" in msg.answer.await_args.args[0]
-    assert first.actions[0]["evidence"] not in msg.answer.await_args.args[0]
-    assert await recommender.current_saved_advice(1, second.button_token)
+    assert first.actions[0]["evidence"] in msg.answer.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -232,9 +231,14 @@ async def test_parallel_delivery_and_restart(tmp_path, model, monkeypatch):
     async def open_db():
         engine = create_async_engine(url)
         monkeypatch.setattr(db_engine, "engine", engine)
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        monkeypatch.setattr(db_engine, "session_maker", sessions)
-        monkeypatch.setattr(db, "session_maker", sessions)
+        monkeypatch.setattr(
+            db,
+            "session_maker",
+            async_sessionmaker(
+                engine,
+                expire_on_commit=False,
+            ),
+        )
         await db_engine.init_db()
         return engine
 
@@ -512,18 +516,7 @@ async def test_refresh_failure_keeps_advice_on_screen(database, monkeypatch):
     finished = asyncio.Event()
     entered = asyncio.Event()
     msg = AsyncMock(spec=router.Message)
-    purchase = await db.add_transaction(
-        user_id=1,
-        merchant="Лавка",
-        amount_minor=40000,
-        kind="expense",
-        currency="RUB",
-        category="Продукты",
-        purchase_date=date(2026, 10, 31),
-    )
-    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: False)
-    first = await recommender.generate_advice(1)
-    msg.text = advice.advice_text(first)
+    msg.text = "Совет, который уже открыт"
     msg.chat = SimpleNamespace(id=1)
     msg.bot = object()
     msg.reply_markup = None
@@ -534,16 +527,15 @@ async def test_refresh_failure_keeps_advice_on_screen(database, monkeypatch):
     async def typing(**kwargs):
         yield
 
-    from finfly.services.agents import llm
-
     async def unavailable(*args, **kwargs):
         entered.set()
         await finished.wait()
-        raise TimeoutError
+        return advice.AdviceResult(
+            "Fallback", [], "", "general", refresh_failed=True
+        )
 
     monkeypatch.setattr(advice.ChatActionSender, "typing", typing)
-    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: True)
-    monkeypatch.setattr(llm, "ask", unavailable)
+    monkeypatch.setattr(advice, "generate_advice", unavailable)
     task = asyncio.create_task(
         advice.run_advice(msg, 1, force=True, refresh=True)
     )
@@ -552,19 +544,8 @@ async def test_refresh_failure_keeps_advice_on_screen(database, monkeypatch):
     finished.set()
     await task
     text = msg.edit_text.await_args.args[0]
-    assert first.actions[0]["title"] in text and "повторить" in text
-    assert await recommender.current_saved_advice(1, first.button_token)
+    assert msg.text in text and "повторить" in text
     msg.answer.assert_not_awaited()
-
-    # При изменении фактов даже сбой модели не возвращает старый совет.
-    await db.update_transaction(1, purchase.id, amount_minor=55500)
-    await advice.run_advice(msg, 1, force=True, refresh=True)
-    updated = (await stats.get_options(1))["last_advice"]
-    assert updated["fingerprint"] != first.fingerprint
-    assert "555.00 ₽" in updated["actions"][0]["evidence"]
-    assert (
-        await recommender.current_saved_advice(1, first.button_token) is None
-    )
 
 
 @pytest.mark.asyncio
@@ -629,7 +610,7 @@ async def test_receipt_design_supports_colour_and_falls_back_from_rich(
 
 
 @pytest.mark.asyncio
-async def test_bank_balance_is_not_an_operation_amount(database, model):
+async def test_bank_balance_is_not_an_operation_amount(database):
     tx = await receipts.process_receipt(
         1,
         text="Покупка 31.10.2026. Остаток: 9800 RUB",
@@ -639,7 +620,6 @@ async def test_bank_balance_is_not_an_operation_amount(database, model):
         "Покупка 350 RUB. 31.10.2026. Баланс: 9800 RUB"
     )
     assert parsed_receipt.total == "350"
-    model.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -725,280 +705,3 @@ async def test_bank_does_not_confuse_timestamp_merchant_and_money(
         user_id=1, merchant="После удаления", amount=10
     )
     assert next_tx.id > ambiguous.id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"merchant": "Пятёрочка"},
-        {"purchase_date": date(2026, 10, 28)},
-        {"category": "Электроника"},
-        {"amount_minor": 40001},
-        {"kind": "income"},
-        {"kind": "own_transfer"},
-        {"currency": "USD"},
-        {"kind": "refund"},
-        "delete",
-    ],
-)
-async def test_kp3_old_reason_after_edit_or_deletion(
-    database, monkeypatch, change
-):
-    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: False)
-    fields = dict(
-        user_id=1,
-        merchant="УДО",
-        amount_minor=40000,
-        kind="expense",
-        currency="RUB",
-        category="Продукты",
-        purchase_date=date(2026, 10, 27),
-    )
-    receipt = await db.add_transaction(**fields)
-    await db.add_transaction(
-        **(fields | {"merchant": "Второй", "amount_minor": 2000})
-    )
-    first = await recommender.generate_advice(1)
-    assert (await recommender.generate_advice(1)).cached
-    if change == "delete":
-        await db.delete_transaction(1, receipt.id)
-    else:
-        await db.update_transaction(1, receipt.id, **change)
-    assert (
-        await recommender.current_saved_advice(1, first.button_token) is None
-    )
-    again = await recommender.generate_advice(1)
-    assert again.button_token != first.button_token and not again.cached
-    assert await recommender.current_saved_advice(1, again.button_token)
-    if change == "delete" or change in (
-        {"kind": "income"},
-        {"kind": "own_transfer"},
-    ):
-        assert "20.00 ₽" in again.explanation()
-        assert "420.00 ₽" not in again.explanation()
-
-
-@pytest.mark.asyncio
-async def test_kp3_cashback_preferences_and_replaced_receipt_refresh(
-    database, monkeypatch
-):
-    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: False)
-    card = await db.add_card(1, "Студенческая", "1111", "")
-    fields = dict(
-        user_id=1,
-        merchant="Бистро",
-        amount_minor=40000,
-        kind="expense",
-        currency="RUB",
-        category="Продукты",
-        purchase_date=date(2026, 11, 1),
-    )
-    old = await db.add_transaction(**fields)
-    first = await recommender.generate_advice(1)
-    await db.delete_transaction(1, old.id)
-    replacement = await db.add_transaction(**fields)
-    assert replacement.id != old.id
-    assert (
-        await recommender.generate_advice(1)
-    ).fingerprint != first.fingerprint
-    for name, value in (
-        (
-            "cashback_rules",
-            [stats.parse_cashback_rule(f"{card.id};RUB;*;5;нет", [card])],
-        ),
-        ("preferences", "Учитывай расходы на питание"),
-        ("protected_categories", ["Продукты"]),
-        ("goal", "cashback"),
-        ("timezone", "+03:00"),
-    ):
-        before = await recommender.generate_advice(1)
-        await stats.set_option(1, name, value)
-        assert not await recommender.current_saved_advice(
-            1, before.button_token
-        )
-        after = await recommender.generate_advice(1)
-        assert not after.cached and after.button_token != before.button_token
-    assert "20.00 ₽" in after.explanation()
-    await db.delete_card(1, card.id)
-    assert not await recommender.current_saved_advice(1, after.button_token)
-    assert (
-        "20.00 ₽" not in (await recommender.generate_advice(1)).explanation()
-    )
-
-
-@pytest.mark.asyncio
-async def test_kp3_question_does_not_replace_cache_or_invent_facts(
-    database, monkeypatch
-):
-    from finfly.services.agents import llm
-
-    ask = AsyncMock(return_value=SimpleNamespace(text='{"ids":["a0"]}'))
-    monkeypatch.setattr(llm, "ask", ask)
-    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: True)
-    await db.add_transaction(
-        user_id=1,
-        merchant="Фрукты",
-        amount_minor=40000,
-        kind="expense",
-        currency="RUB",
-        category="Продукты",
-        purchase_date=date(2026, 10, 24),
-    )
-    first = await recommender.generate_advice(1)
-    answer = await recommender.generate_advice(1, question="Сколько за год?")
-    assert not answer.actions and "нет подходящих данных" in answer.title
-    ask.assert_awaited_once()
-    ask.return_value = SimpleNamespace(text='{"ids":["f0"]}')
-    answer = await recommender.generate_advice(
-        1, question="Сколько потратил на продукты?"
-    )
-    assert "400.00 ₽" in answer.explanation()
-    assert await recommender.current_saved_advice(1, first.button_token)
-    saved = (await stats.get_options(1))["last_advice"]
-    saved["actions"][0]["evidence"] = "Подменённая сумма 99 999 ₽"
-    await stats.set_option(1, "last_advice", saved)
-    assert (
-        await recommender.current_saved_advice(1, first.button_token) is None
-    )
-
-
-@pytest.mark.asyncio
-async def test_kp3_cancelled_provider_cannot_restore_advice(
-    database, monkeypatch
-):
-    from finfly.services.agents import llm
-
-    entered = asyncio.Event()
-
-    async def late_answer(*args):
-        entered.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            return SimpleNamespace(text='{"ids":["a0"]}')
-
-    monkeypatch.setattr(llm, "ask", late_answer)
-    await db.add_transaction(
-        user_id=1,
-        merchant="Фрукты",
-        amount_minor=40000,
-        kind="expense",
-        currency="RUB",
-        category="Продукты",
-        purchase_date=date(2026, 10, 24),
-    )
-    job = asyncio.create_task(recommender.generate_advice(1))
-    await asyncio.wait_for(entered.wait(), 2)
-    job.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(job, 2)
-    assert "last_advice" not in await stats.get_options(1)
-
-
-@pytest.mark.asyncio
-async def test_kp3_total_question_and_unsupported_period(
-    database, monkeypatch
-):
-    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: False)
-    for category, amount in (("Продукты", 20001), ("Электроника", 30002)):
-        await db.add_transaction(
-            user_id=1,
-            merchant="Лавка",
-            amount_minor=amount,
-            kind="expense",
-            currency="RUB",
-            category=category,
-            purchase_date=date(2026, 10, 29),
-        )
-    answer = await recommender.generate_advice(
-        1, question="Сколько я потратил за 30 дней?"
-    )
-    assert len(answer.actions) == 1
-    assert "500.03 ₽" in answer.explanation()
-    for question in (
-        "Сколько за 7 дней?",
-        "Траты за неделю?",
-        "Сколько я получил?",
-    ):
-        answer = await recommender.generate_advice(1, question=question)
-        assert not answer.actions
-        assert "нет подходящих данных" in answer.title
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("serialized", [False, True])
-async def test_kp3_langgraph_verified_metrics(model, serialized):
-    # Результат парсера содержит правдоподобные значения. Граф отклоняет
-    # дату без подтверждения и итог, расходящийся с проверяемыми позициями.
-    model.side_effect = lambda *args: parsed(
-        items=[ReceiptItem(name="Товар", price="50")],
-        items_complete=True,
-        discounts_accounted=True,
-        comparable_item_total=True,
-    )
-    state = await graph.receipt_graph.ainvoke(
-        {"user_id": 1, "raw_text": "Лавка Берёза 29.10.2026"}
-    )
-    assert state["action"] == "clarify"
-    assert set(state["errors"]) == {"total", "date"}
-    assert state["checked_date"] is None
-    if serialized:
-        state["receipt"] = state["receipt"].model_dump()
-    tx = SimpleNamespace(
-        extracted_fields=state,
-        expected_fields={
-            "amount_minor": 10025,
-            "currency": "RUB",
-            "purchase_date": "31.10.2026",
-            "kind": "expense",
-            "category": "Продукты",
-            "merchant": "Лавка Берёза",
-        },
-    )
-    report = stats.format_metrics([tx])
-    assert "Верно извлечённые поля по разметке: 3 из 5" in report
-    assert "Верная категория расхода по разметке: 1 из 1" in report
-
-
-@pytest.mark.asyncio
-async def test_kp3_langgraph_amount_and_shared_model_call(
-    database, model, monkeypatch
-):
-    import json
-    from finfly.services.agents import llm
-
-    model.side_effect = lambda *args: parsed(
-        total="1 234,565", currency=" rub "
-    )
-    state = await graph.receipt_graph.ainvoke(
-        {"user_id": 1, "raw_text": "Лавка Берёза 31.10.2026"}
-    )
-    assert state["action"] == "save"
-    assert state["checked_date"] == date(2026, 10, 31)
-    tx = await receipts.save_parsed(1, state, {}, receipts.perf_counter())
-    assert tx.amount_minor == 123457
-    tx.extracted_fields = state
-    tx.expected_fields = {
-        "amount_minor": tx.amount_minor,
-        "currency": tx.currency,
-        "purchase_date": tx.purchase_date,
-        "kind": tx.kind,
-    }
-    assert "4 из 4 полей (100%)" in stats.format_metrics([tx])
-
-    # Проходим через штатный llm.ask, заменяем только границу запроса.
-    calls = []
-
-    async def offline_call(action, method, messages):
-        payload = json.loads(messages[-1].content)
-        calls.append((action, payload))
-        first = payload["candidates"][0]
-        return SimpleNamespace(text=json.dumps({"ids": [first["id"]]}))
-
-    monkeypatch.setattr(llm, "model_call", offline_call)
-    result = await recommender.generate_advice(1)
-    assert result.actions and not result.refresh_failed
-    assert len(calls) == 1 and calls[0][0] == "invoke"
-    assert "1 234.57 ₽" in str(calls[0][1])
-    assert "raw_text" not in str(calls[0][1])

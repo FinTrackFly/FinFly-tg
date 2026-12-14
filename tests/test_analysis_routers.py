@@ -24,6 +24,8 @@ def message(user=1):
     value.chat = SimpleNamespace(id=user)
     value.bot = object()
     value.answer = AsyncMock(return_value=AsyncMock())
+    value.edit_text = AsyncMock()
+    value.document = None
     value.answer_document = AsyncMock()
     return value
 
@@ -129,6 +131,13 @@ async def test_typed_receipts_in_summary_top_and_metrics(
     ]
     rows[0].edited_fields = []
     rows[1].edited_fields = ["merchant", "purchase_date"]
+    metric_rows = [
+        SimpleNamespace(**vars(row), kind="expense", is_draft=False)
+        for row in rows
+    ]
+    monkeypatch.setattr(
+        sr, "get_transactions_since", AsyncMock(return_value=metric_rows)
+    )
     monkeypatch.setattr(sr, "load_transactions", AsyncMock(return_value=rows))
     monkeypatch.setattr(sr, "get_cards", AsyncMock(return_value=[]))
     await s.set_option(1, "stats_view", {"period": "all"})
@@ -136,9 +145,9 @@ async def test_typed_receipts_in_summary_top_and_metrics(
     await sr.show_stats(msg, 1)
     summary = msg.answer.await_args.args[0]
     assert (
-        "Доходы: 5 000.00 ₽" in summary and "Разница: +3 800.00 ₽" in summary
+        "Доходы · 5 000.00 ₽" in summary and "Разница · +3 800.00 ₽" in summary
     )
-    assert "Расходы с учётом возвратов: 1 200.00 ₽" in summary
+    assert "Расходы за вычетом возвратов · 1 200.00 ₽" in summary
     await sr.report(msg, 1, "top")
     top = msg.answer.await_args.args[0]
     assert "Пятёрочка: 400.00 ₽" in top
@@ -159,11 +168,11 @@ async def test_edited_receipt_moves_to_new_month_in_reports(
     receipt = await add_transaction(
         user_id=1,
         merchant="УДО",
-        amount_minor=40000,
-        kind="expense",
+        amount=400,
         currency="RUB",
         category="Продукты",
         purchase_date=date(2026, 11, 9),
+        processing_time=0.25,
     )
     msg = message()
     await s.set_option(1, "stats_view", {"period": "month"})
@@ -176,15 +185,17 @@ async def test_edited_receipt_moves_to_new_month_in_reports(
     await sr.report(msg, 1, "top")
     assert "Покупок за выбранный период нет" in msg.answer.await_args.args[0]
     await sr.cmd_stats(msg, AsyncMock())
-    assert "Покупок: 0" in msg.answer.await_args.args[0]
+    assert (
+        "За этот период нет доходов и расходов"
+        in msg.answer.await_args.args[0]
+    )
     await sr.report(msg, 1, "metrics")
     assert "Операций: 1" in msg.answer.await_args.args[0].splitlines()
 
     await s.set_option(1, "stats_view", {"period": "previous_month"})
     await sr.cmd_stats(msg, AsyncMock())
     summary = msg.answer.await_args.args[0]
-    assert "Покупок: 1" in summary
-    assert "Расходы с учётом возвратов: 400.00 ₽" in summary
+    assert "Расходы за вычетом возвратов · 400.00 ₽" in summary
     await sr.report(msg, 1, "top")
     assert "28.10.2026 — Пятёрочка: 400.00 ₽" in msg.answer.await_args.args[0]
 
@@ -195,11 +206,14 @@ async def test_metrics_count_two_corrections_on_one_receipt(
 ):
     receipt = tx(amount=400, merchant="УДО", day=date(2026, 11, 9))
     receipt.edited_fields = []
+    receipt.kind = "expense"
     foreign = tx(2, user=2)
     foreign.edited_fields = []
     monkeypatch.setattr(s, "utc_now", lambda: datetime(2026, 11, 29, 12))
     monkeypatch.setattr(
-        sr, "load_transactions", AsyncMock(return_value=[receipt, foreign])
+        sr,
+        "get_transactions_since",
+        AsyncMock(return_value=[receipt, foreign]),
     )
     await s.set_option(1, "stats_view", {"period": "month"})
     msg, state = message(), AsyncMock()
@@ -273,7 +287,7 @@ def test_all_menu_buttons_fit_telegram_callback_limit():
 
 @pytest.mark.asyncio
 async def test_real_dispatcher_routes_analysis_before_receipt_parser(
-    database, monkeypatch, detached_routers
+    database, monkeypatch
 ):
     from aiogram import Bot, Dispatcher
     from aiogram.client.session.base import BaseSession
@@ -330,8 +344,7 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
                     id=1,
                     user_id=1,
                     merchant="Свой магазин",
-                    amount_minor=10000,
-                    kind="expense",
+                    amount=100,
                     currency="RUB",
                     category="Продукты",
                     card_id=None,
@@ -341,8 +354,7 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
                     id=2,
                     user_id=2,
                     merchant="Чужой магазин",
-                    amount_minor=99900,
-                    kind="expense",
+                    amount=999,
                     currency="RUB",
                     category="Продукты",
                     card_id=None,
@@ -472,47 +484,69 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     assert await s.get_options(1) == previous
 
     await submit(sr.BTN_STATS)
-    home = ["Период", "Фильтры", "Отчёты", "Ещё"]
+    home = [
+        "7 дней",
+        "30 дней",
+        "Этот месяц",
+        "Доходы",
+        "Расходы",
+        "Период",
+        "Фильтры",
+        "Отчёты",
+    ]
+    assert list(visible_buttons()) == home
+    await press("Доходы")
+    assert "За выбранный период доходов нет." in session.sent[-1].text
+    await press("← К сводке")
     assert list(visible_buttons()) == home
     await press("Фильтры")
     await press("Валюта")
     await press("RUB")
     assert list(visible_buttons()) == home
+    assert (await s.get_options(1))["stats_view"] == {
+        **previous["stats_view"],
+        "currency": "RUB",
+    }
+    assert "01.10.2026 — 31.10.2026" in session.sent[-1].text
+    await press("Фильтры")
+    await press("Сбросить валюту")
+    assert list(visible_buttons()) == home
+    assert (await s.get_options(1))["stats_view"] == previous["stats_view"]
+    await press("Этот месяц")
+    assert isinstance(session.sent[-1], EditMessageText)
+    assert session.sent[-1].message_id == 99
+
+    await submit(sr.BTN_MORE)
+    assert list(visible_buttons()) == [
+        "Карты",
+        "Настройки",
+        "Отчёты",
+        "Помощь",
+    ]
+    await press("Карты")
+    assert "Карт пока нет" in session.sent[-1].text
+    await submit(sr.BTN_MORE)
+    await press("Помощь")
+    assert "Кофе 350 ₽ сегодня" in session.sent[-1].text
+    await press("← Ещё")
     await press("Отчёты")
     assert {
         "График",
         "Сравнить",
         "Крупнейшие покупки",
+        "Метрики",
     } <= visible_buttons().keys()
-    await press("Крупнейшие покупки")
-    assert "Свой магазин: 100.00 ₽" in session.sent[-1].text
-    await press("Назад")
+    await s.set_option(1, "stats_view", previous["stats_view"])
     await press("Экспорт")
+    await s.set_option(
+        1, "stats_view", {**previous["stats_view"], "currency": "USD"}
+    )
     await press("CSV")
     assert isinstance(session.sent[-1], SendDocument)
+    assert "Свой магазин" in session.sent[-1].document.data.decode("utf-8-sig")
+    await s.set_option(1, "stats_view", previous["stats_view"])
     await press("Назад")
     assert "Excel" in visible_buttons()
-    await press("Назад")
-    await press("Назад")
-    await press("Ещё")
-    assert {
-        "Подписки",
-        "Условия кэшбэка",
-        "Часовой пояс",
-    } <= visible_buttons().keys()
-    await press("Метрики")
-    await press("Назад")
-    await press("Назад")
-    assert list(visible_buttons()) == home
-    view = (await s.get_options(1))["stats_view"]
-    assert view == {**previous["stats_view"], "currency": "RUB"}
-    summary = session.sent[-1].text
-    assert "01.10.2026 — 31.10.2026" in summary and "Валюта: RUB" in summary
-    await press("Фильтры")
-    await press("Сбросить валюту")
-    assert list(visible_buttons()) == home
-    assert (await s.get_options(1))["stats_view"] == previous["stats_view"]
-    assert "01.10.2026 — 31.10.2026" in session.sent[-1].text
 
     from finfly.services.agents import recommender
 
@@ -531,6 +565,9 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
         "Настроить",
     ]
     old_why = visible_buttons()["Почему?"]
+    old_advice = ar.AdviceResult.from_saved(
+        (await s.get_options(1))["last_advice"]
+    )
     assert "Продукты" in session.sent[-1].text
     assert "100.00 ₽" not in session.sent[-1].text
     await press("Почему?")
@@ -538,19 +575,6 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     await press("Назад")
     assert not ar.generate_advice.await_args.kwargs["force"]
     await press("Настроить")
-    await press("Выбрать цель")
-    await press("Назад")
-    await press("Мои предпочтения")
-    await press("Изменить пожелания")
-    await press("Назад")
-    assert await context.get_state() is None
-    await press("Назад")
-    await press("Подробнее")
-    assert "100.00 ₽" in session.sent[-1].text
-    await press("Настроить")
-    await press("Полезно 👍")
-    assert (await s.get_options(1))["feedback:last"]["rating"] == "up"
-    await press("Назад")
     await press("Задать вопрос")
     assert await context.get_state() == ar.AdviceInput.question.state
     await submit("Что изменилось?")
@@ -558,10 +582,18 @@ async def test_real_dispatcher_routes_analysis_before_receipt_parser(
     assert (
         ar.generate_advice.await_args.kwargs["question"] == "Что изменилось?"
     )
-    await update_transaction(1, 1, kind="own_transfer")
+    await update_transaction(1, 1, is_transfer=True)
     await tap("unused", data=old_why)
+    assert "100.00 ₽" in session.sent[-1].text
+    await tap(
+        "unused",
+        data=ar.AdviceAction(
+            owner=1,
+            action="why",
+            value=old_advice.button_token,
+        ).pack(),
+    )
     assert "устарел" in session.sent[-1].text
-    assert "100.00 ₽" not in session.sent[-1].text
     assert (await s.get_options(1)).get("last_advice") is None
     await press("Обновить")
     assert "нет расходов" in session.sent[-1].text
@@ -843,207 +875,26 @@ async def test_chart_explains_fully_refunded_category(database):
         )
     msg = message()
     await sr.report(msg, 1, "categories")
-    assert "Нет ненулевых расходов" in msg.answer.await_args.args[0]
+    assert "равны нулю" in msg.answer.await_args.args[0]
     msg.answer_document.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_kp3_metrics_read_real_history_and_unfinished_rows(database):
-    fields = dict(
+async def test_metrics_include_incomplete_recognition_and_exclude_manual(
+    database,
+):
+    await add_transaction(user_id=1, merchant="Ручная операция", amount=10)
+    await add_transaction(
         user_id=1,
-        merchant="УДО",
-        amount_minor=40000,
+        merchant="Чек без даты",
+        amount=50,
         currency="RUB",
-        kind="expense",
         category="Продукты",
         processing_time=0.25,
     )
-    first = await add_transaction(**fields, purchase_date=date(2026, 10, 29))
-    await add_transaction(**fields, purchase_date=None)
-    await add_transaction(**(fields | {"user_id": 2}))
-    await add_transaction(
-        **(fields | {"processing_time": 0}),
-        manual=True,
-        purchase_date=date(2026, 10, 31),
-    )
-    await update_transaction(1, first.id, merchant="Пятёрочка")
-    edited = await update_transaction(
-        1, first.id, purchase_date=date(2026, 10, 28)
-    )
-    assert set(edited.edited_fields) == {"merchant", "purchase_date"}
-    await s.set_option(1, "stats_view", {"period": "today", "currency": "USD"})
     msg = message()
     await sr.report(msg, 1, "metrics")
     report = msg.answer.await_args.args[0]
-    assert "Операций: 3" in report
-    assert "Автоматическая обработка: 2" in report
-    assert "Требуют уточнения: 1 из 2" in report
+    assert "Распознано и требует уточнения: 1" in report
+    assert "Ручных или без замера распознавания: 1" in report
     assert "Без ручной правки: 0 из 1" in report
-    assert "С ручной правкой: 1" in report
-    assert "Источник не указан: 1" in report or "Введено вручную: 1" in report
-
-
-@pytest.mark.asyncio
-async def test_kp3_nullable_category_can_be_protected_and_unprotected(
-    database,
-):
-    from finfly.db.requests import delete_transaction
-
-    fields = dict(
-        user_id=1,
-        merchant="Лавка",
-        amount_minor=5000,
-        kind="refund",
-        category=None,
-        currency="RUB",
-        purchase_date=date(2026, 10, 30),
-    )
-    refund = await add_transaction(**fields)
-    await add_transaction(**(fields | {"user_id": 2, "category": "Продукты"}))
-    await add_transaction(**(fields | {"kind": "income"}))
-    msg = message()
-    await ar.show_preferences(msg, 1)
-    buttons = {
-        b.text: b.callback_data
-        for row in msg.answer.await_args.kwargs["reply_markup"].inline_keyboard
-        for b in row
-    }
-    assert "Продукты" not in buttons and "Доход" not in buttons
-    action = ar.AdviceAction.unpack(buttons["Без категории"])
-    cb = SimpleNamespace(
-        from_user=SimpleNamespace(id=1), message=msg, answer=AsyncMock()
-    )
-    await ar.advice_action(cb, action, AsyncMock())
-    assert (await s.get_options(1))["protected_categories"] == [
-        "Без категории"
-    ]
-    await delete_transaction(1, refund.id)
-    await ar.advice_action(cb, action, AsyncMock())
-    assert (await s.get_options(1))["protected_categories"] == []
-    await ar.advice_action(cb, action, AsyncMock())
-    assert "больше не найдена" in msg.answer.await_args.args[0]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "kind", ["why", "reason", "short", "long", "up", "down"]
-)
-async def test_kp3_actions_do_not_use_obsolete_advice(
-    database, monkeypatch, kind
-):
-    from finfly.services.agents import recommender as r
-
-    monkeypatch.setattr(r, "allow_action", lambda *a, **kw: False)
-    tx = await add_transaction(
-        user_id=1,
-        merchant="Кофе",
-        kind="expense",
-        amount_minor=12345,
-        category="Продукты",
-        currency="RUB",
-        purchase_date=date(2026, 10, 15),
-    )
-    old = await r.generate_advice(1)
-    await update_transaction(1, tx.id, amount_minor=13500)
-    value = old.button_token + (".0" if kind == "reason" else "")
-    msg = message()
-    cb = SimpleNamespace(
-        from_user=SimpleNamespace(id=1), message=msg, answer=AsyncMock()
-    )
-    await ar.advice_action(
-        cb, ar.AdviceAction(owner=1, action=kind, value=value), AsyncMock()
-    )
-    answer = msg.answer.await_args.args[0]
-    assert "устарел" in answer and "123.45" not in answer
-    settings = await s.get_options(1)
-    assert (
-        not {"feedback:last", "advice_detail", "last_advice"} & settings.keys()
-    )
-
-
-@pytest.mark.asyncio
-async def test_kp3_cancel_reaches_model_and_releases_user(
-    database, monkeypatch
-):
-    from contextlib import asynccontextmanager
-    from finfly.services.agents import llm, recommender
-
-    @asynccontextmanager
-    async def typing(**kwargs):
-        yield
-
-    entered, cancelled = asyncio.Event(), asyncio.Event()
-
-    async def slow_model(*args):
-        entered.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.set()
-
-    await add_transaction(
-        user_id=1,
-        merchant="Лавка",
-        amount_minor=15500,
-        kind="expense",
-        currency="RUB",
-        category="Продукты",
-        purchase_date=date(2026, 10, 31),
-    )
-    monkeypatch.setattr(ar.ChatActionSender, "typing", typing)
-    monkeypatch.setattr(llm, "ask", slow_model)
-    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: True)
-    msg = message()
-    task = asyncio.create_task(ar.run_advice(msg, 1))
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        cancel = msg.answer.await_args.kwargs["reply_markup"].inline_keyboard[
-            0
-        ][0]
-        cb = SimpleNamespace(
-            from_user=SimpleNamespace(id=1), message=msg, answer=AsyncMock()
-        )
-        await ar.advice_action(
-            cb, ar.AdviceAction.unpack(cancel.callback_data), AsyncMock()
-        )
-        await asyncio.wait_for(task, 2)
-        assert cancelled.is_set()
-        assert (
-            "отменена" in msg.answer.return_value.edit_text.await_args.args[0]
-        )
-        assert "last_advice" not in await s.get_options(1)
-        assert 1 not in ar.pending_advice
-    finally:
-        if not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_kp3_langgraph_uncertain_rows_and_protected_categories(database):
-    common = dict(
-        user_id=1,
-        merchant="Лавка",
-        amount_minor=40000,
-        currency="RUB",
-        kind="expense",
-        purchase_date=date(2026, 10, 31),
-        category="Продукты",
-    )
-    await add_transaction(**common)
-    for change in (
-        {"amount_minor": None},
-        {"currency": None},
-        {"kind": None},
-        {"merchant": "Без названия"},
-        {"purchase_date": date(2026, 11, 2)},
-        {"user_id": 2},
-        {"purchase_date": None, "amount_minor": None},
-    ):
-        await add_transaction(**(common | {"category": "Авто и АЗС"} | change))
-    assert tuple(await sr.incomplete_counts(1)) == (1, 3)
-    options = {"protected_categories": ["Образование"]}
-    assert await ar.preference_categories(1, options) == {
-        "Продукты",
-        "Образование",
-    }

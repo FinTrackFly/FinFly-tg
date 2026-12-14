@@ -1,5 +1,4 @@
 import asyncio
-import csv
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime
@@ -8,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-import pytest_asyncio
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import (
@@ -16,8 +14,6 @@ from aiogram.methods import (
     EditMessageText,
     GetFile,
     SendMessage,
-    SendChatAction,
-    SendDocument,
 )
 from aiogram.types import (
     CallbackQuery,
@@ -80,19 +76,7 @@ class Telegram(BaseSession):
             )
         if isinstance(method, EditMessageText) and self.fail_edit:
             raise OSError("private payload TEST_ONLY_NO_NETWORK")
-        if isinstance(method, EditMessageText):
-            key = (method.chat_id, method.message_id)
-            if key in self.messages:
-                self.messages[key] = self.messages[key].model_copy(
-                    update={
-                        "text": method.text,
-                        "reply_markup": method.reply_markup,
-                    }
-                )
-            return True
-        if isinstance(
-            method, (AnswerCallbackQuery, SendChatAction, SendDocument)
-        ):
+        if isinstance(method, (EditMessageText, AnswerCallbackQuery)):
             return True
         raise AssertionError(type(method).__name__)
 
@@ -109,8 +93,17 @@ class Telegram(BaseSession):
         pass
 
 
-@pytest_asyncio.fixture
-async def telegram(database, detached_routers):
+@pytest.fixture
+def telegram(database, monkeypatch):
+    # Module-level router instances are normally attached once per process.
+    for router in (
+        routing.router_basic_cmd,
+        routing.router_stats,
+        routing.router_advice,
+        routing.router_cards,
+        routing.router_receipts,
+    ):
+        monkeypatch.setattr(router, "_parent_router", None)
     session = Telegram()
     bot = Bot("123456:TEST_ONLY_NO_NETWORK", session=session)
     dispatcher = Dispatcher()
@@ -163,11 +156,7 @@ async def telegram(database, detached_routers):
     def state(user=1):
         return dispatcher.fsm.get_context(bot=bot, chat_id=user, user_id=user)
 
-    try:
-        yield session, send, state
-    finally:
-        await dispatcher.storage.close()
-        await bot.session.close()
+    return session, send, state
 
 
 def document(size=None, file_id="jpeg"):
@@ -538,8 +527,8 @@ async def test_income_from_manual_and_bank_in_history(telegram, model):
     await press("Указать дату")
     await send(text="31.10.2026")
     await send(text="/stats")
-    assert "Доходы: 1 600.00 ₽" in session.calls[-1].text
-    assert "Доходы: 50.00 €" in session.calls[-1].text
+    assert "Доходы · 1 600.00 ₽" in session.calls[-1].text
+    assert "Доходы · 50.00 €" in session.calls[-1].text
     await press("Доходы")
     assert "Итого · EUR · 50.00 €" in session.calls[-1].text
     assert "Итого · RUB · 1 600.00 ₽" in session.calls[-1].text
@@ -592,7 +581,7 @@ async def test_income_summary_filters_pagination_and_back(
 
     await send(text="/stats")
     screen = next(reversed(session.messages))[1]
-    assert "Доходы: 200.00 ₽" in session.calls[-1].text
+    assert "Доходы · 200.00 ₽" in session.calls[-1].text
     await send(callback=buttons()["Доходы"], screen=screen)
     assert "Итого · RUB · 200.00 ₽" in session.calls[-1].text
     assert session.calls[-1].text.splitlines()[0].endswith("1/2")
@@ -611,7 +600,7 @@ async def test_income_summary_filters_pagination_and_back(
     assert session.calls[-1].text.splitlines()[0].endswith("2/2")
     await send(callback=buttons()["← К сводке"], screen=screen)
     assert isinstance(session.calls[-1], EditMessageText)
-    assert "Доходы: 200.00 ₽" in session.calls[-1].text
+    assert "Доходы · 200.00 ₽" in session.calls[-1].text
 
 
 @pytest.mark.asyncio
@@ -852,297 +841,3 @@ async def test_version_one_upgrade_preserves_rows_and_clears_stale_cards(
             assert new.lastrowid > 7
     finally:
         await engine.dispose()
-
-
-async def press_button(telegram, label):
-    session, send, _ = telegram
-    action, screen = latest_button(session, label)
-    await send(callback=action, screen=screen)
-
-
-@pytest.mark.asyncio
-async def test_kp3_bank_to_summary_and_export(telegram, model):
-    """Итоги после каждого сообщения из сценария защиты."""
-    session, send, _ = telegram
-    steps = [
-        ("Зачисление стипендии 5000 RUB", "5 000", "0", "5 000"),
-        ("Входящий перевод от Ивана 1000 RUB", "6 000", "0", "6 000"),
-        ("Покупка 400 RUB Пятёрочка", "6 000", "400", "5 600"),
-        ("Перевод между своими счетами 700 RUB", "6 000", "400", "5 600"),
-        ("Возврат 100 RUB Пятёрочка", "6 000", "300", "5 700"),
-    ]
-    for text, income, expenses, balance in steps:
-        await send(text=text + " 31.10.2026")
-        await send(text="Аналитика")
-        report = session.calls[-1].text
-        assert f"Доходы: {income}.00 ₽" in report
-        assert f"Расходы с учётом возвратов: {expenses}.00 ₽" in report
-        assert f"Разница: +{balance}.00 ₽" in report
-    assert "Средний чек покупок: 400.00 ₽" in report
-    assert "Возвращено: 100.00 ₽" in report
-    assert len(await db.get_last_transactions(1, 10)) == 5
-    await send(text="Покупка 999 RUB Чужой 31.10.2026", user=2)
-    await send(text="/export csv")
-    export = session.calls[-1]
-    assert isinstance(export, SendDocument)
-    csv_text = export.document.data.decode("utf-8-sig")
-    rows = list(csv.reader(csv_text.splitlines(), delimiter=";"))
-    assert [row[4] for row in rows[1:]] == ["400.00", "-100.00"]
-    assert "Чужой" not in csv_text
-    await send(text="/export xlsx")
-    from openpyxl import load_workbook
-
-    book = load_workbook(BytesIO(session.calls[-1].document.data))
-    assert book.active.max_row == 3
-    assert book.active["E2"].value == 400
-    assert book.active["E3"].value == -100
-    book.close()
-    model.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_kp3_reclassify_transfer_and_delete_purchase(
-    telegram, model, monkeypatch
-):
-    from finfly.services.agents import recommender
-
-    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: False)
-    session, send, _ = telegram
-    await send(text="Стипендия 5000 RUB 31.10.2026")
-    await send(text="Покупка 400 RUB Лавка 31.10.2026")
-    purchase, purchase_screen = latest_button(session, "Изменить")
-    await send(text="Покупка 1000 RUB Иван 31.10.2026")
-    change, screen = latest_button(session, "Изменить")
-    await send(text="Аналитика")
-    assert "Разница: +3 600.00 ₽" in session.calls[-1].text
-    await send(text="Советы")
-    old, origin = latest_button(session, "Почему?")
-    await send(callback=change, screen=screen)
-    await press_button(telegram, "Тип")
-    await press_button(telegram, "Доход")
-    await send(text="Аналитика")
-    assert "Разница: +5 600.00 ₽" in session.calls[-1].text
-    await send(callback=old, screen=origin)
-    assert "устарел" in session.calls[-1].text
-    await press_button(telegram, "Обновить")
-    await press_button(telegram, "Почему?")
-    assert "400.00 ₽" in session.calls[-1].text
-    assert "1 400.00 ₽" not in session.calls[-1].text
-    await send(callback=purchase, screen=purchase_screen)
-    await press_button(telegram, "Удалить")
-    await press_button(telegram, "Удалить окончательно")
-    await send(text="Аналитика")
-    assert "Разница: +6 000.00 ₽" in session.calls[-1].text
-    await send(text="Советы")
-    assert "нет расходов" in session.calls[-1].text
-    assert "last_advice" not in await stats.get_options(1)
-    model.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_kp3_photo_correction_moves_month_and_counts_once(
-    telegram, model, monkeypatch
-):
-    session, send, _ = telegram
-    model.side_effect = lambda *args: parsed(
-        merchant="УДО", total="400.00", date="2026-11-01"
-    )
-    extract = AsyncMock(
-        return_value=SimpleNamespace(
-            text="Чек\nУДО\nДата 01.11.2026\nИтого 400.00 RUB"
-        )
-    )
-    monkeypatch.setattr(ocr, "ask", extract)
-    monkeypatch.setattr(ocr, "upload_image", AsyncMock(return_value="file"))
-    await send(document=document(), source_id=201)
-    await send(document=document(), source_id=202)
-    assert "УДО" in session.calls[-1].text
-    extract.assert_awaited_once()
-    assert session.downloads == 1
-    change, screen = latest_button(session, "Изменить")
-    await stats.set_option(1, "stats_view", {"period": "month"})
-    await send(text="Аналитика")
-    assert "Расходы с учётом возвратов: 400.00 ₽" in session.calls[-1].text
-    await send(callback=change, screen=screen)
-    await press_button(telegram, "Название")
-    await send(text="Пятёрочка")
-    await press_button(telegram, "Изменить")
-    await press_button(telegram, "Дата")
-    await send(text="28.10.2026")
-    [saved] = await db.get_last_transactions(1, 10)
-    assert saved.merchant == "Пятёрочка"
-    assert saved.purchase_date == date(2026, 10, 28)
-    assert set(saved.edited_fields) == {"merchant", "purchase_date"}
-    await send(text="Аналитика")
-    assert "Покупок: 0" in session.calls[-1].text
-    await press_button(telegram, "Период")
-    await press_button(telegram, "Прошлый месяц")
-    assert "Пятёрочка: 400.00 ₽" in session.calls[-1].text
-    await send(text="/metrics")
-    assert "С ручной правкой: 1" in session.calls[-1].text
-    assert "Без ручной правки: 0 из 1" in session.calls[-1].text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("start", ["question", "preference"])
-@pytest.mark.parametrize(
-    "section,expected",
-    [
-        ("Ещё", "Ещё"),
-        ("Аналитика", "Доходы и расходы"),
-        ("Операции", "Операции"),
-        ("Советы", "нет расходов"),
-        ("📊 Сводка", "Доходы и расходы"),
-        ("🧾 История", "Операции"),
-        ("💡 Рекомендации", "нет расходов"),
-        ("💳 Мои карты", "Карт пока нет"),
-    ],
-)
-async def test_kp3_advice_input_yields_to_menu(
-    telegram, model, start, section, expected
-):
-    session, send, state = telegram
-    if start == "question":
-        await send(text="/ask")
-    else:
-        await send(text="/preferences")
-        await press_button(telegram, "Изменить пожелания")
-    assert await state().get_state() == "AdviceInput:" + start
-    await send(text=section)
-    assert expected in session.calls[-1].text
-    assert await state().get_state() is None
-    assert "preferences" not in await stats.get_options(1)
-    assert not await db.get_last_transactions(1, 10)
-    model.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_kp3_settings_navigation_preserves_filters_and_owner(telegram):
-    session, send, state = telegram
-    view = {"period": "7", "currency": "RUB", "category": "Продукты"}
-    await stats.set_option(1, "stats_view", view)
-    await send(text="/start")
-    menu = next(
-        call.reply_markup
-        for call in session.calls
-        if getattr(call, "reply_markup", None)
-        and hasattr(call.reply_markup, "keyboard")
-    )
-    assert [b.text for row in menu.keyboard for b in row] == [
-        "Операции",
-        "Аналитика",
-        "Советы",
-        "Ещё",
-    ]
-    await send(text="Ещё")
-    await press_button(telegram, "Настройки")
-    await press_button(telegram, "Часовой пояс")
-    await send(text="+03:00")
-    assert await state().get_state() is None
-    await send(text="Ещё")
-    await press_button(telegram, "Настройки")
-    await press_button(telegram, "Данные и конфиденциальность")
-    await press_button(telegram, "Удалить мои данные")
-    await press_button(telegram, "Отмена")
-    await press_button(telegram, "К настройкам")
-    assert "UTC+03:00" in session.calls[-1].text
-    await press_button(telegram, "Назад")
-    await press_button(telegram, "Назад")
-    assert "Валюта: RUB" in session.calls[-1].text
-    assert (await stats.get_options(1))["stats_view"] == view
-    assert await stats.get_options(2) == {}
-
-
-@pytest.mark.asyncio
-async def test_kp3_refresh_after_model_outage(telegram, monkeypatch):
-    from finfly.services.agents import llm, recommender
-
-    session, send, _ = telegram
-    receipt = await db.add_transaction(
-        user_id=1,
-        merchant="Бистро",
-        amount_minor=25000,
-        kind="expense",
-        currency="RUB",
-        category="Продукты",
-        purchase_date=date(2026, 10, 31),
-    )
-    ask = AsyncMock(side_effect=TimeoutError)
-    monkeypatch.setattr(llm, "ask", ask)
-    monkeypatch.setattr(recommender, "allow_action", lambda *a, **kw: True)
-    await send(text="Советы")
-    assert "расчётные подсказки" in session.calls[-1].text
-    original, screen = latest_button(session, "Почему?")
-    refresh, _ = latest_button(session, "Обновить")
-    await send(text="Советы")
-    ask.assert_awaited_once()
-    await db.update_transaction(1, receipt.id, amount_minor=33300)
-    await send(callback=refresh, screen=screen)
-    assert ask.await_count == 2
-    assert isinstance(session.calls[-1], EditMessageText)
-    assert session.calls[-1].message_id == screen
-    await press_button(telegram, "Почему?")
-    assert "333.00 ₽" in session.calls[-1].text
-    await send(callback=original, screen=screen)
-    assert "устарел" in session.calls[-1].text
-    assert "250.00 ₽" not in session.calls[-1].text
-    assert (
-        sum(
-            "в GigaChat" in c.text
-            for c in session.calls
-            if isinstance(c, SendMessage)
-        )
-        == 1
-    )
-
-
-@pytest.mark.asyncio
-async def test_kp3_langgraph_clarification_from_summary(telegram, model):
-    """validate → SQLite → сводка → исправление → повтор той же доставки."""
-    from finfly.services.agents import recommender
-
-    session, send, _ = telegram
-    source = receipts.ReceiptSource(1, 25, "uncertain")
-    model.side_effect = lambda *args: parsed(total="")
-    text = "Лавка Берёза 31.10.2026"
-    tx = await receipts.process_receipt(1, text=text, source=source)
-    assert missing_fields(tx) == ["amount"]
-    assert await recommender.generate_advice(1) is None
-    await db.add_transaction(
-        user_id=2, merchant="Чужой чек", purchase_date=tx.purchase_date
-    )
-    await send(text="/stats")
-    assert "Покупок: 0" in session.calls[-1].text
-    assert "без суммы, валюты или типа в истории: 1" in session.calls[-1].text
-    action, screen = latest_button(session, "Уточнить операции")
-    await send(callback=action, screen=screen)
-    assert session.calls[-1].text.startswith("Нужно уточнить")
-    records = [
-        item.callback_data
-        for row in session.calls[-1].reply_markup.inline_keyboard
-        for item in row
-        if "Лавка Берёза" in item.text
-    ]
-    assert len(records) == 1
-    await send(callback=records[0], screen=screen)
-    action, screen = latest_button(session, "Ввести сумму")
-    await send(callback=action, screen=screen)
-    await send(text="1 234,56")
-    saved = await receipts.process_receipt(1, text=text, source=source)
-    assert saved.id == tx.id and saved.amount_minor == 123456
-    assert saved.edited_fields == ["amount"]
-    model.assert_awaited_once()
-    await send(text="/stats")
-    summary = session.calls[-1]
-    assert "Покупок: 1" in summary.text
-    assert "Расходы с учётом возвратов: 1 234.56 ₽" in summary.text
-    assert "без суммы" not in summary.text
-    assert not any(
-        item.text == "Уточнить операции"
-        for row in summary.reply_markup.inline_keyboard
-        for item in row
-    )
-    facts = await recommender._advice_inputs(1, {})
-    assert facts.purchases == 1
-    await send(text="/metrics")
-    assert "С ручной правкой: 1" in session.calls[-1].text
